@@ -2774,8 +2774,18 @@ def _collect_profile_gateway_topology() -> Dict[str, Any]:
     return {"profiles": profile_names, "gateway_mode": mode, "gateways": gateways}
 
 
-@app.get("/api/status")
-async def get_status(profile: Optional[str] = None):
+_STATUS_SNAPSHOT_TTL_SECONDS = 5.0
+_StatusCacheKey = Tuple[int, str, bool]
+_status_flights: Dict[_StatusCacheKey, "asyncio.Task"] = {}
+_status_snapshots: Dict[_StatusCacheKey, Tuple[float, dict]] = {}
+
+
+def _status_reset_for_tests() -> None:
+    _status_flights.clear()
+    _status_snapshots.clear()
+
+
+async def _compute_status(profile: Optional[str] = None):
     status_scope = None
     requested_profile = (profile or "").strip()
     # Plain /api/status stays the machine-level public liveness probe. The
@@ -2995,6 +3005,48 @@ async def get_status(profile: Optional[str] = None):
     finally:
         if status_scope is not None:
             status_scope.__exit__(*sys.exc_info())
+
+
+async def _run_status_flight(key: _StatusCacheKey, profile: Optional[str]) -> dict:
+    try:
+        payload = await _compute_status(profile)
+        _status_snapshots[key] = (time.monotonic(), payload)
+        return payload
+    finally:
+        _status_flights.pop(key, None)
+
+
+@app.get("/api/status")
+async def get_status(profile: Optional[str] = None):
+    """Return status while collapsing duplicate Desktop liveness polls."""
+    requested_profile = (profile or "").strip()
+    profile_key = "" if requested_profile.lower() == "current" else requested_profile
+    loop = asyncio.get_running_loop()
+    key: _StatusCacheKey = (
+        id(loop),
+        profile_key,
+        bool(getattr(app.state, "auth_required", False)),
+    )
+    now = time.monotonic()
+
+    snapshot = _status_snapshots.get(key)
+    if snapshot is not None and now - snapshot[0] <= _STATUS_SNAPSHOT_TTL_SECONDS:
+        return snapshot[1]
+
+    # Keep arbitrary profile query keys bounded to the short TTL window.
+    for stale_key, (created_at, _payload) in list(_status_snapshots.items()):
+        if now - created_at > _STATUS_SNAPSHOT_TTL_SECONDS:
+            _status_snapshots.pop(stale_key, None)
+
+    flight = _status_flights.get(key)
+    if flight is None:
+        flight = asyncio.create_task(_run_status_flight(key, profile))
+        _status_flights[key] = flight
+        flight.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    # A caller disconnect must not cancel the shared computation for other
+    # Desktop clients or prevent the successful snapshot from being populated.
+    return await asyncio.shield(flight)
 
 
 _WINDOWS_11_MIN_BUILD = 22000
