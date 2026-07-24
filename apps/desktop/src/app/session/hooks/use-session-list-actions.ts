@@ -69,11 +69,34 @@ interface UseSessionListActionsArgs {
   profileScope: string
 }
 
+interface RefreshEpoch {
+  profileScope: string
+  requestGeneration: number
+  flight: Promise<void> | null
+  phase: 'initial' | 'trailing' | null
+  dirty: boolean
+}
+
 /** Owns the sidebar's session-list fetching + paging: recents, cron runs/jobs,
  *  and the per-platform messaging slices. Returns the callbacks the controller
  *  wires into the sidebar and refresh effects. */
 export function useSessionListActions({ profileScope }: UseSessionListActionsArgs) {
-  const refreshSessionsRequestRef = useRef(0)
+  const refreshEpochRef = useRef<RefreshEpoch | null>(null)
+
+  // Re-home synchronously during render. An old profile flight keeps its own
+  // epoch object, so it cannot consume the new profile's dirty bit, advance
+  // its request generation, or publish rows into the new scope.
+  if (!refreshEpochRef.current || refreshEpochRef.current.profileScope !== profileScope) {
+    refreshEpochRef.current = {
+      profileScope,
+      requestGeneration: 0,
+      flight: null,
+      phase: null,
+      dirty: false
+    }
+  }
+
+  const refreshEpoch = refreshEpochRef.current
 
   // Messaging-platform sessions as their own slice, fetched separately from
   // local recents so each platform renders a self-managed section and never
@@ -137,9 +160,9 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
     }
   }, [profileScope])
 
-  const refreshSessions = useCallback(async () => {
-    const requestId = refreshSessionsRequestRef.current + 1
-    refreshSessionsRequestRef.current = requestId
+  const runSessionsRefreshOnce = useCallback(async () => {
+    const requestId = refreshEpoch.requestGeneration + 1
+    refreshEpoch.requestGeneration = requestId
     // The loading flag exists to drive the initial skeletons (they only render
     // while the list is empty). Turn-complete / reconnect refreshes over a
     // populated list used to flip it true→false anyway, churning every
@@ -163,7 +186,7 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
       // with few recent sessions isn't windowed out of the cross-profile
       // recency page — the empty-history-on-profile-switch bug. Cron + messaging
       // stay cross-profile.
-      const sessionProfile = profileScope === ALL_PROFILES ? 'all' : profileScope
+      const sessionProfile = refreshEpoch.profileScope === ALL_PROFILES ? 'all' : refreshEpoch.profileScope
 
       // Batched: one request opens each profile DB once and returns all three
       // source-scoped slices, instead of three separate listAllProfileSessions
@@ -177,7 +200,7 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
         messagingExclude: MESSAGING_EXCLUDED_SOURCES
       })
 
-      if (refreshSessionsRequestRef.current === requestId) {
+      if (refreshEpochRef.current === refreshEpoch && refreshEpoch.requestGeneration === requestId) {
         const recents = result.recents
 
         // Signature-gate the swap (same pattern as cron/messaging): a refresh
@@ -213,14 +236,59 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
         setMessagingTruncated(result.messaging.sessions.length >= MESSAGING_SECTION_LIMIT)
       }
     } finally {
-      if (showLoading && refreshSessionsRequestRef.current === requestId) {
+      if (
+        showLoading &&
+        refreshEpochRef.current === refreshEpoch &&
+        refreshEpoch.requestGeneration === requestId
+      ) {
         setSessionsLoading(false)
       }
     }
 
     // Cron *jobs* are a distinct API (getCronJobs), not a session slice.
-    void refreshCronJobs()
-  }, [profileScope, refreshCronJobs])
+    if (refreshEpochRef.current === refreshEpoch) {
+      void refreshCronJobs()
+    }
+  }, [refreshCronJobs, refreshEpoch])
+
+  const refreshSessions = useCallback(async (): Promise<void> => {
+    if (refreshEpoch.flight) {
+      // Only initial-pass triggers request a trailing pass. Triggers during
+      // the trailing pass share the flight but can never create pass three.
+      if (refreshEpoch.phase === 'initial') {
+        refreshEpoch.dirty = true
+      }
+
+      return refreshEpoch.flight
+    }
+
+    let flight!: Promise<void>
+
+    const runFlight = async (): Promise<void> => {
+      try {
+        refreshEpoch.phase = 'initial'
+        refreshEpoch.dirty = false
+        await runSessionsRefreshOnce()
+
+        if (refreshEpoch.dirty) {
+          refreshEpoch.phase = 'trailing'
+          refreshEpoch.dirty = false
+          await runSessionsRefreshOnce()
+        }
+      } finally {
+        if (refreshEpoch.flight === flight) {
+          refreshEpoch.flight = null
+          refreshEpoch.phase = null
+          refreshEpoch.dirty = false
+        }
+      }
+    }
+
+    flight = runFlight()
+    refreshEpoch.flight = flight
+
+    return flight
+  }, [refreshEpoch, runSessionsRefreshOnce])
 
   const loadMoreSessions = useCallback(async () => {
     bumpSessionsLimit()

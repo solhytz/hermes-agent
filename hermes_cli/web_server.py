@@ -4439,49 +4439,104 @@ def get_profiles_sessions(
     }
 
 
-@app.get("/api/profiles/sessions/sidebar")
-def get_profiles_sessions_sidebar(
-    recents_profile: str = "all",
-    recents_limit: int = 20,
-    recents_exclude: str = None,
-    cron_limit: int = 50,
-    messaging_limit: int = 100,
-    messaging_exclude: str = None,
-):
-    """Batched sidebar session slices — one profile-DB open per refresh.
+# ── Sidebar admission control ───────────────────────────────────────────────
+# Identical concurrent requests share one computation, a short successful
+# snapshot absorbs bursts, and at most two distinct computations run at once.
+# Abandoned/deadline-bound work stops cooperatively through SQLite's progress
+# handler rather than occupying a worker indefinitely.
 
-    The desktop sidebar needs three source-scoped windows per refresh: recents
-    (local chats, scoped to the active profile), cron sessions (all profiles),
-    and messaging-platform sessions (all profiles). Served as three separate
-    ``/api/profiles/sessions`` calls they reopened every profile's ``state.db``
-    three times and re-counted each refresh. This opens each DB once and runs
-    the three filtered queries together, returning the three windows in one
-    payload. Read-only and process-light, same row projection and 300s active
-    heuristic as ``/api/profiles/sessions``.
+from hermes_cli import profiles as profiles_module
 
-    The caller passes the source taxonomy (``recents_exclude`` /
-    ``messaging_exclude`` CSV, ``source=cron`` is implicit) so this stays
-    taxonomy-agnostic like the per-slice endpoint. All three slices use
-    ``min_messages=1`` / ``archived=exclude`` / recency order, matching the
-    desktop's per-slice calls.
-    """
-    from hermes_state import SessionDB
-    from hermes_cli import profiles as profiles_mod
+_SIDEBAR_MAX_CONCURRENT_COMPUTATIONS = 2
+_SIDEBAR_SNAPSHOT_TTL_SECONDS = 2.0
+_SIDEBAR_RETRY_AFTER_SECONDS = 1
+_SIDEBAR_QUERY_DEADLINE_SECONDS = 20.0
+_SIDEBAR_PROGRESS_GUARD_OPS = 5000
 
-    # cron + messaging are cross-profile; recents is scoped to recents_profile.
-    # Scan every profile once regardless (each DB opened a single time).
+
+class _SidebarComputationCancelled(Exception):
+    """Compute aborted because every waiter disconnected."""
+
+
+class _SidebarFlight:
+    __slots__ = ("task", "cancel", "waiters")
+
+    def __init__(self) -> None:
+        self.task: Optional["asyncio.Task"] = None
+        self.cancel = threading.Event()
+        self.waiters = 0
+
+
+_sidebar_flights: Dict[tuple, _SidebarFlight] = {}
+_sidebar_snapshots: Dict[tuple, Tuple[float, dict]] = {}
+_sidebar_metrics: Dict[str, int] = {
+    "computations": 0,
+    "single_flight_hits": 0,
+    "snapshot_hits": 0,
+    "rejected_overload": 0,
+    "cancelled": 0,
+    "deadline_aborts": 0,
+    "last_duration_ms": 0,
+    "last_db_ops": 0,
+}
+
+
+def _numeric_fd_count() -> int:
+    """Numeric descriptor count only (no paths or identities)."""
     try:
-        infos = profiles_mod.list_profiles()
-        targets: List[Tuple[str, Path]] = [(info.name, info.path) for info in infos]
+        return len(os.listdir("/dev/fd"))
     except Exception:
-        _log.exception("GET /api/profiles/sessions/sidebar: list_profiles failed")
+        return -1
+
+
+def _sidebar_metrics_snapshot() -> Dict[str, int]:
+    snapshot = dict(_sidebar_metrics)
+    snapshot["active"] = len(_sidebar_flights)
+    snapshot["numeric_fds"] = _numeric_fd_count()
+    return snapshot
+
+
+def _sidebar_reset_for_tests() -> None:
+    _sidebar_flights.clear()
+    _sidebar_snapshots.clear()
+    for key in list(_sidebar_metrics):
+        _sidebar_metrics[key] = 0
+
+
+def _compute_profiles_sessions_sidebar(
+    params: Dict[str, Any], cancel_event: "threading.Event", deadline: float
+) -> dict:
+    """Compute all sidebar slices while opening each relevant profile DB once."""
+    import sqlite3 as _sqlite3
+
+    from hermes_state import SessionDB
+
+    recents_profile = str(params.get("recents_profile") or "all")
+    recents_limit = int(params.get("recents_limit") or 20)
+    recents_exclude = params.get("recents_exclude") or ""
+    cron_limit = int(params.get("cron_limit") or 50)
+    messaging_limit = int(params.get("messaging_limit") or 100)
+    messaging_exclude = params.get("messaging_exclude") or ""
+    recents_total_mode = str(params.get("recents_total_mode") or "exact")
+
+    started = time.perf_counter()
+    db_ops = 0
+
+    # Directory scan + name validation only: no per-profile config, skill,
+    # runtime-status, or gateway inspection on this hot path.
+    try:
+        targets: List[Tuple[str, Path]] = [
+            (name, Path(path)) for name, path in profiles_module.profiles_to_serve(True)
+        ]
+    except Exception:
+        _log.exception("GET /api/profiles/sessions/sidebar: profile enumeration failed")
         targets = []
     if not targets:
-        targets.append(("default", profiles_mod.get_profile_dir("default")))
+        targets.append(("default", profiles_module.get_profile_dir("default")))
 
-    recents_scope = (recents_profile or "all").strip() or "all"
-    recents_exclude_list = [s for s in (recents_exclude or "").split(",") if s.strip()]
-    messaging_exclude_list = [s for s in (messaging_exclude or "").split(",") if s.strip()]
+    recents_scope = recents_profile.strip() or "all"
+    recents_exclude_list = [s for s in recents_exclude.split(",") if s.strip()]
+    messaging_exclude_list = [s for s in messaging_exclude.split(",") if s.strip()]
 
     recents_cap = min(max(recents_limit, 1), 500)
     cron_cap = min(max(cron_limit, 1), 500)
@@ -4496,14 +4551,18 @@ def get_profiles_sessions_sidebar(
     now = time.time()
 
     def _tag(rows: List[Dict[str, Any]], name: str) -> List[Dict[str, Any]]:
-        for s in rows:
-            s["profile"] = name
-            s["is_default_profile"] = name == "default"
-            s["is_active"] = (
-                s.get("ended_at") is None
-                and (now - s.get("last_active", s.get("started_at", 0))) < 300
+        for session in rows:
+            session["profile"] = name
+            session["is_default_profile"] = name == "default"
+            session["is_active"] = (
+                session.get("ended_at") is None
+                and (
+                    now
+                    - session.get("last_active", session.get("started_at", 0))
+                )
+                < 300
             )
-            s["archived"] = bool(s.get("archived"))
+            session["archived"] = bool(session.get("archived"))
         return rows
 
     def _slice(db, *, source=None, exclude=None, cap):
@@ -4519,7 +4578,19 @@ def get_profiles_sessions_sidebar(
             compact_rows=True,
         )
 
+    exact_totals = recents_total_mode != "none"
+
+    def _should_abort() -> bool:
+        return cancel_event.is_set() or time.monotonic() > deadline
+
     for name, home in targets:
+        if cancel_event.is_set():
+            raise _SidebarComputationCancelled()
+        if time.monotonic() > deadline:
+            _sidebar_metrics["deadline_aborts"] += 1
+            errors.append({"profile": name, "error": "sidebar deadline exceeded"})
+            break
+
         db_path = Path(home) / "state.db"
         if not db_path.exists():
             continue
@@ -4529,40 +4600,86 @@ def get_profiles_sessions_sidebar(
             errors.append({"profile": name, "error": str(exc)})
             continue
         try:
+            db.set_progress_guard(_should_abort, ops=_SIDEBAR_PROGRESS_GUARD_OPS)
             if recents_scope == "all" or name == recents_scope:
+                # Probe one row past the cap so has_more never needs a COUNT.
                 recents_rows.extend(
-                    _tag(_slice(db, exclude=recents_exclude_list, cap=recents_cap), name)
+                    _tag(
+                        _slice(db, exclude=recents_exclude_list, cap=recents_cap + 1),
+                        name,
+                    )
                 )
-                rtotal = db.session_count(
-                    exclude_sources=recents_exclude_list or None,
-                    min_message_count=1,
-                    include_archived=False,
-                    archived_only=False,
-                    exclude_children=True,
-                )
-                recents_total += rtotal
-                recents_profile_totals[name] = rtotal
+                db_ops += 1
+                if exact_totals:
+                    profile_total = db.session_count(
+                        exclude_sources=recents_exclude_list or None,
+                        min_message_count=1,
+                        include_archived=False,
+                        archived_only=False,
+                        exclude_children=True,
+                    )
+                    db_ops += 1
+                    recents_total += profile_total
+                    recents_profile_totals[name] = profile_total
             cron_rows.extend(_tag(_slice(db, source="cron", cap=cron_cap), name))
+            db_ops += 1
             messaging_rows.extend(
                 _tag(_slice(db, exclude=messaging_exclude_list, cap=messaging_cap), name)
             )
+            db_ops += 1
+        except _sqlite3.OperationalError as exc:
+            if cancel_event.is_set():
+                raise _SidebarComputationCancelled()
+            if time.monotonic() > deadline:
+                _sidebar_metrics["deadline_aborts"] += 1
+                errors.append({"profile": name, "error": "query aborted at deadline"})
+            else:
+                errors.append({"profile": name, "error": str(exc)})
         except Exception as exc:
             errors.append({"profile": name, "error": str(exc)})
         finally:
+            try:
+                db.set_progress_guard(None)
+            except Exception:
+                pass
             db.close()
 
     def _window(rows: List[Dict[str, Any]], cap: int) -> List[Dict[str, Any]]:
-        rows.sort(key=lambda s: s.get("last_active") or s.get("started_at") or 0, reverse=True)
-        win = rows[:cap]
-        _strip_session_list_rows(win)
-        return win
+        rows.sort(
+            key=lambda session: session.get("last_active")
+            or session.get("started_at")
+            or 0,
+            reverse=True,
+        )
+        window = rows[:cap]
+        _strip_session_list_rows(window)
+        return window
+
+    recents_payload: Dict[str, Any] = {
+        "sessions": _window(recents_rows, recents_cap),
+        "has_more": len(recents_rows) > recents_cap,
+    }
+    if exact_totals:
+        recents_payload["total"] = recents_total
+        recents_payload["profile_totals"] = recents_profile_totals
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    _sidebar_metrics["last_duration_ms"] = duration_ms
+    _sidebar_metrics["last_db_ops"] = db_ops
+    _log.info(
+        "sidebar computed duration_ms=%d profiles=%d db_ops=%d errors=%d "
+        "active=%d fds=%d total_mode=%s",
+        duration_ms,
+        len(targets),
+        db_ops,
+        len(errors),
+        len(_sidebar_flights),
+        _numeric_fd_count(),
+        recents_total_mode,
+    )
 
     return {
-        "recents": {
-            "sessions": _window(recents_rows, recents_cap),
-            "total": recents_total,
-            "profile_totals": recents_profile_totals,
-        },
+        "recents": recents_payload,
         "cron": {"sessions": _window(cron_rows, cron_cap)},
         "messaging": {
             "sessions": _window(messaging_rows, messaging_cap),
@@ -4570,6 +4687,99 @@ def get_profiles_sessions_sidebar(
         },
         "errors": errors,
     }
+
+
+async def _run_sidebar_flight(
+    key: tuple, params: Dict[str, Any], flight: _SidebarFlight
+) -> dict:
+    _sidebar_metrics["computations"] += 1
+    try:
+        payload = await asyncio.to_thread(
+            _compute_profiles_sessions_sidebar,
+            params,
+            flight.cancel,
+            time.monotonic() + _SIDEBAR_QUERY_DEADLINE_SECONDS,
+        )
+        _sidebar_snapshots[key] = (time.monotonic(), payload)
+        return payload
+    except _SidebarComputationCancelled:
+        _sidebar_metrics["cancelled"] += 1
+        raise
+    finally:
+        _sidebar_flights.pop(key, None)
+
+
+@app.get("/api/profiles/sessions/sidebar")
+async def get_profiles_sessions_sidebar(
+    request: Request,
+    recents_profile: str = "all",
+    recents_limit: int = 20,
+    recents_exclude: str = None,
+    cron_limit: int = 50,
+    messaging_limit: int = 100,
+    messaging_exclude: str = None,
+    recents_total_mode: str = "exact",
+):
+    """Admission-controlled façade for the batched sidebar computation."""
+    params = {
+        "recents_profile": recents_profile,
+        "recents_limit": recents_limit,
+        "recents_exclude": recents_exclude,
+        "cron_limit": cron_limit,
+        "messaging_limit": messaging_limit,
+        "messaging_exclude": messaging_exclude,
+        "recents_total_mode": recents_total_mode,
+    }
+    key = (
+        str(recents_profile or "all"),
+        int(recents_limit),
+        str(recents_exclude or ""),
+        int(cron_limit),
+        int(messaging_limit),
+        str(messaging_exclude or ""),
+        str(recents_total_mode or "exact"),
+    )
+
+    snapshot = _sidebar_snapshots.get(key)
+    if snapshot is not None and (
+        time.monotonic() - snapshot[0] <= _SIDEBAR_SNAPSHOT_TTL_SECONDS
+    ):
+        _sidebar_metrics["snapshot_hits"] += 1
+        return snapshot[1]
+
+    flight = _sidebar_flights.get(key)
+    if flight is None:
+        if len(_sidebar_flights) >= _SIDEBAR_MAX_CONCURRENT_COMPUTATIONS:
+            _sidebar_metrics["rejected_overload"] += 1
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "sidebar computation limit reached",
+                    "retry_after": _SIDEBAR_RETRY_AFTER_SECONDS,
+                },
+                headers={"Retry-After": str(_SIDEBAR_RETRY_AFTER_SECONDS)},
+            )
+        flight = _SidebarFlight()
+        _sidebar_flights[key] = flight
+        flight.task = asyncio.create_task(_run_sidebar_flight(key, params, flight))
+        flight.task.add_done_callback(lambda task: task.cancelled() or task.exception())
+    else:
+        _sidebar_metrics["single_flight_hits"] += 1
+
+    flight.waiters += 1
+    try:
+        while True:
+            done, _pending = await asyncio.wait(
+                {flight.task}, timeout=0.25, return_when=asyncio.FIRST_COMPLETED
+            )
+            if done:
+                return flight.task.result()
+            if await request.is_disconnected():
+                return Response(status_code=204)
+    finally:
+        flight.waiters -= 1
+        if flight.waiters <= 0 and flight.task is not None and not flight.task.done():
+            flight.cancel.set()
 
 
 @app.get("/api/sessions/search")

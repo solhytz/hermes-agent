@@ -1449,16 +1449,38 @@ class SessionDB:
         """Close the database connection.
 
         Attempts a TRUNCATE WAL checkpoint first so that exiting processes
-        help shrink the WAL file.
+        help shrink the WAL file. Read-only connections skip the attempt
+        entirely because a checkpoint is a write operation that cannot
+        succeed on a ``mode=ro`` connection.
         """
         with self._lock:
             if self._conn:
-                try:
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except Exception as exc:
-                    logger.debug("WAL checkpoint (TRUNCATE) at close failed: %s", exc)
+                if not self.read_only:
+                    try:
+                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception as exc:
+                        logger.debug("WAL checkpoint (TRUNCATE) at close failed: %s", exc)
                 self._conn.close()
                 self._conn = None
+
+    def set_progress_guard(
+        self, should_abort: Optional[Callable[[], bool]], ops: int = 20000
+    ) -> None:
+        """Install, or clear with ``None``, a cooperative query-abort guard.
+
+        SQLite calls the handler every *ops* virtual-machine instructions; a
+        truthy callback aborts the running statement. Guard state is scoped to
+        this connection and callers should clear it when their query ends.
+        """
+        with self._lock:
+            if self._conn is None:
+                return
+            if should_abort is None:
+                self._conn.set_progress_handler(None, 0)
+            else:
+                self._conn.set_progress_handler(
+                    lambda: 1 if should_abort() else 0, max(1, int(ops))
+                )
 
     @staticmethod
     def _parse_schema_columns(schema_sql: str) -> Dict[str, Dict[str, str]]:

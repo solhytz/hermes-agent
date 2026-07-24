@@ -55,11 +55,11 @@ const sidebar = (
 const listSidebarSessions = vi.fn()
 const listAllProfileSessions = vi.fn()
 
-vi.mock('@/hermes', async importOriginal => ({
-  ...(await importOriginal<Record<string, unknown>>()),
+vi.mock('@/hermes', () => ({
   getCronJobs: vi.fn(async () => []),
   listAllProfileSessions: (...args: unknown[]) => listAllProfileSessions(...args),
-  listSidebarSessions: (...args: unknown[]) => listSidebarSessions(...args)
+  listSidebarSessions: (...args: unknown[]) => listSidebarSessions(...args),
+  setApiRequestProfile: vi.fn()
 }))
 
 beforeEach(() => {
@@ -224,5 +224,146 @@ describe('refreshSessions batches slices into one request', () => {
     })
 
     expect(getCronJobs).toHaveBeenLastCalledWith('all')
+  })
+})
+
+describe('refreshSessions profile-epoch and max-two-pass scheduling', () => {
+  it('keeps only B rows when A resolves first after a switch and B is dirtied', async () => {
+    const resolvers: Array<(value: SidebarSessionsResponse) => void> = []
+    listSidebarSessions.mockImplementation(
+      () => new Promise<SidebarSessionsResponse>(resolve => resolvers.push(resolve))
+    )
+
+    const hook = renderHook(({ scope }) => useSessionListActions({ profileScope: scope }), {
+      initialProps: { scope: 'profile-a' }
+    })
+
+    let profileA!: Promise<void>
+    let profileB!: Promise<void>
+    let profileBTrigger!: Promise<void>
+
+    act(() => {
+      profileA = hook.result.current.refreshSessions()
+    })
+    hook.rerender({ scope: 'profile-b' })
+    act(() => {
+      profileB = hook.result.current.refreshSessions()
+      profileBTrigger = hook.result.current.refreshSessions()
+    })
+
+    expect(listSidebarSessions).toHaveBeenCalledTimes(2)
+    expect(listSidebarSessions.mock.calls[0][0].recentsProfile).toBe('profile-a')
+    expect(listSidebarSessions.mock.calls[1][0].recentsProfile).toBe('profile-b')
+
+    await act(async () => {
+      resolvers[0](
+        sidebar({
+          sessions: [row('a', { profile: 'profile-a' })],
+          total: 1,
+          profile_totals: { 'profile-a': 1 }
+        })
+      )
+      await profileA
+    })
+
+    expect($sessions.get()).toEqual([])
+    expect(listSidebarSessions).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      resolvers[1](
+        sidebar({
+          sessions: [row('b', { profile: 'profile-b' })],
+          total: 1,
+          profile_totals: { 'profile-b': 1 }
+        })
+      )
+      await vi.waitFor(() => expect(listSidebarSessions).toHaveBeenCalledTimes(3))
+      expect(listSidebarSessions.mock.calls[2][0].recentsProfile).toBe('profile-b')
+      resolvers[2](
+        sidebar({
+          sessions: [row('b2', { profile: 'profile-b' })],
+          total: 1,
+          profile_totals: { 'profile-b': 1 }
+        })
+      )
+      await Promise.all([profileB, profileBTrigger])
+    })
+
+    expect($sessions.get().map(session => session.id)).toEqual(['b2'])
+    expect($sessions.get().every(session => session.profile === 'profile-b')).toBe(true)
+  })
+
+  it('coalesces every initial-pass trigger into exactly one trailing request', async () => {
+    const resolvers: Array<(value: SidebarSessionsResponse) => void> = []
+    listSidebarSessions.mockImplementation(
+      () => new Promise<SidebarSessionsResponse>(resolve => resolvers.push(resolve))
+    )
+    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
+
+    let initial!: Promise<void>
+    let triggerOne!: Promise<void>
+    let triggerTwo!: Promise<void>
+
+    act(() => {
+      initial = result.current.refreshSessions()
+      triggerOne = result.current.refreshSessions()
+      triggerTwo = result.current.refreshSessions()
+    })
+    expect(listSidebarSessions).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      resolvers[0](sidebar({ sessions: [row('first')], total: 1, profile_totals: {} }))
+      await vi.waitFor(() => expect(listSidebarSessions).toHaveBeenCalledTimes(2))
+      resolvers[1](sidebar({ sessions: [row('trailing')], total: 1, profile_totals: {} }))
+      await Promise.all([initial, triggerOne, triggerTwo])
+    })
+
+    expect(listSidebarSessions).toHaveBeenCalledTimes(2)
+    expect($sessions.get().map(session => session.id)).toEqual(['trailing'])
+  })
+
+  it('never creates a third request from repeated triggers during trailing', async () => {
+    const resolvers: Array<(value: SidebarSessionsResponse) => void> = []
+    listSidebarSessions.mockImplementation(
+      () => new Promise<SidebarSessionsResponse>(resolve => resolvers.push(resolve))
+    )
+    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
+
+    let initial!: Promise<void>
+    let dirtyInitial!: Promise<void>
+
+    act(() => {
+      initial = result.current.refreshSessions()
+      dirtyInitial = result.current.refreshSessions()
+    })
+
+    await act(async () => {
+      resolvers[0](sidebar({ sessions: [row('first')], total: 1, profile_totals: {} }))
+      await vi.waitFor(() => expect(listSidebarSessions).toHaveBeenCalledTimes(2))
+    })
+
+    let trailingTriggerOne!: Promise<void>
+    let trailingTriggerTwo!: Promise<void>
+    let trailingTriggerThree!: Promise<void>
+
+    act(() => {
+      trailingTriggerOne = result.current.refreshSessions()
+      trailingTriggerTwo = result.current.refreshSessions()
+      trailingTriggerThree = result.current.refreshSessions()
+    })
+
+    await act(async () => {
+      resolvers[1](sidebar({ sessions: [row('second')], total: 1, profile_totals: {} }))
+      await Promise.all([
+        initial,
+        dirtyInitial,
+        trailingTriggerOne,
+        trailingTriggerTwo,
+        trailingTriggerThree
+      ])
+    })
+
+    expect(listSidebarSessions).toHaveBeenCalledTimes(2)
+    expect($sessions.get().map(session => session.id)).toEqual(['second'])
   })
 })
