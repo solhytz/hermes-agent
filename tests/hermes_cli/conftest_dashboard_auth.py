@@ -80,6 +80,7 @@ class StubAuthProvider(DashboardAuthProvider):
 
     name = "stub"
     display_name = "Stub IdP (test only)"
+    client_id = "stub-client"
 
     def __init__(self, default_ttl: int = 3600):
         self._default_ttl = default_ttl

@@ -631,10 +631,32 @@ async def api_auth_ws_ticket(request: Request):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     # Import here so the routes module stays usable in test contexts that
-    # don't load the ticket store.
+    # don't load the ticket store or collaboration extension.
+    from hermes_cli.dashboard_auth.principal import (
+        PrincipalConfigurationError,
+        PrincipalUnmappedError,
+        resolve_authenticated_principal,
+    )
     from hermes_cli.dashboard_auth.ws_tickets import TTL_SECONDS, mint_ticket
 
-    ticket = mint_ticket(user_id=sess.user_id, provider=sess.provider)
+    provider = get_provider(sess.provider)
+    try:
+        principal = resolve_authenticated_principal(
+            provider=provider,
+            subject=sess.user_id,
+        )
+    except PrincipalUnmappedError as exc:
+        _log.warning("dashboard collaboration identity rejected for provider %r: %s", sess.provider, exc)
+        raise HTTPException(status_code=403, detail="Authenticated collaboration identity is not mapped") from exc
+    except PrincipalConfigurationError as exc:
+        _log.error("dashboard collaboration configuration is invalid: %s", exc)
+        raise HTTPException(status_code=503, detail="Authenticated collaboration identity is unavailable") from exc
+
+    ticket = mint_ticket(
+        user_id=sess.user_id,
+        provider=sess.provider,
+        principal=principal,
+    )
     audit_log(
         AuditEvent.WS_TICKET_MINTED,
         provider=sess.provider,

@@ -289,10 +289,21 @@ class MemoryStore:
 
     @staticmethod
     def _path_for(target: str) -> Path:
-        mem_dir = get_memory_dir()
         if target == "user":
-            return mem_dir / "USER.md"
-        return mem_dir / "MEMORY.md"
+            try:
+                from tui_gateway.authenticated_principal_context import (
+                    authenticated_user_profile_path,
+                    current_authenticated_principal,
+                )
+
+                principal = current_authenticated_principal()
+                if principal is not None:
+                    return authenticated_user_profile_path(principal)
+            except (ImportError, RuntimeError):
+                # Non-dashboard runtimes retain the legacy profile-scoped store.
+                pass
+            return get_memory_dir() / "USER.md"
+        return get_memory_dir() / "MEMORY.md"
 
     def _reload_target(self, target: str, *, skip_drift: bool = False) -> Optional[str]:
         """Re-read entries from disk into in-memory state.

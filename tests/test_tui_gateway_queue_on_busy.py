@@ -13,7 +13,18 @@ import threading
 import time
 import types
 
+from hermes_cli.dashboard_auth.principal import AuthenticatedPrincipal
 from tui_gateway import server
+
+
+def _principal(author_id: str) -> AuthenticatedPrincipal:
+    return AuthenticatedPrincipal(
+        author_id=author_id,
+        display_name=author_id.title(),
+        profile_key=author_id,
+        provider="nous",
+        subject=f"sub-{author_id}",
+    )
 
 
 def _session(agent=None, **extra):
@@ -45,6 +56,31 @@ def test_enqueue_merges_second_arrival_losslessly():
     assert session["queued_prompt"]["text"] == "first\n\nsecond"
     # Latest transport wins so the drain streams to the most recent client.
     assert session["queued_prompt"]["transport"] == "ws-2"
+
+
+def test_enqueue_snapshots_transport_principal():
+    sam = _principal("sam")
+    transport = types.SimpleNamespace(principal=sam)
+    session = _session()
+
+    assert server._enqueue_prompt(session, "hello", transport) is True
+    assert session["queued_prompt"]["principal"] == sam
+
+
+def test_enqueue_rejects_cross_principal_merge():
+    session = _session()
+    assert server._enqueue_prompt(
+        session,
+        "first",
+        types.SimpleNamespace(principal=_principal("sol")),
+    ) is True
+    assert server._enqueue_prompt(
+        session,
+        "second",
+        types.SimpleNamespace(principal=_principal("sam")),
+    ) is False
+    assert session["queued_prompt"]["text"] == "first"
+    assert session["queued_prompt"]["principal"].author_id == "sol"
 
 
 # ── _handle_busy_submit (policy) ───────────────────────────────────────────
@@ -149,6 +185,22 @@ def test_drain_fires_queued_prompt_and_claims_running(monkeypatch):
     assert session["running"] is True
     assert session["queued_prompt"] is None
     assert session["transport"] == "ws-9"
+
+
+def test_drain_passes_snapshotted_principal(monkeypatch):
+    fired = {}
+    sam = _principal("sam")
+
+    def capture(rid, sid, session, text, *, principal=None):
+        fired.update(rid=rid, sid=sid, text=text, principal=principal)
+
+    monkeypatch.setattr(server, "_run_prompt_submit", capture)
+    session = _session(
+        queued_prompt={"text": "go", "transport": "ws-9", "principal": sam}
+    )
+
+    assert server._drain_queued_prompt("r1", "sid", session) is True
+    assert fired["principal"] == sam
 
 
 def test_drain_noop_when_nothing_queued(monkeypatch):

@@ -1,8 +1,10 @@
 import asyncio
+import json
 import threading
 import time
 
 from hermes_cli import mcp_startup
+from hermes_cli.dashboard_auth.principal import AuthenticatedPrincipal
 from tui_gateway import server
 from tui_gateway import ws as ws_mod
 
@@ -40,6 +42,49 @@ def test_ws_startup_starts_background_mcp_discovery(monkeypatch):
         server._sessions.clear()
 
     assert calls == [{"logger": ws_mod._log, "thread_name": "tui-ws-mcp-discovery"}]
+
+
+def test_ws_ready_exposes_only_public_authenticated_principal(monkeypatch):
+    monkeypatch.setattr(
+        mcp_startup,
+        "start_background_mcp_discovery",
+        lambda **_kw: None,
+    )
+    sent: list[str] = []
+
+    class FakeWS:
+        async def accept(self):
+            pass
+
+        async def send_text(self, line):
+            sent.append(line)
+
+        async def receive_text(self):
+            raise ws_mod._WebSocketDisconnect()
+
+        async def close(self):
+            pass
+
+    principal = AuthenticatedPrincipal(
+        author_id="sam",
+        display_name="Sam",
+        profile_key="sam",
+        provider="nous",
+        subject="opaque-provider-subject",
+    )
+    server._sessions.clear()
+    try:
+        asyncio.run(ws_mod.handle_ws(FakeWS(), principal=principal))
+    finally:
+        server._sessions.clear()
+
+    ready = json.loads(sent[0])
+    assert ready["params"]["type"] == "gateway.ready"
+    assert ready["params"]["payload"]["principal"] == {
+        "author_id": "sam",
+        "display_name": "Sam",
+    }
+    assert "subject" not in json.dumps(ready)
 
 
 def _run_disconnect(monkeypatch, seed):

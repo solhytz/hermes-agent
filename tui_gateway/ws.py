@@ -31,6 +31,7 @@ import socket
 import threading
 from typing import Any
 
+from hermes_cli.dashboard_auth.principal import AuthenticatedPrincipal
 from tui_gateway import server
 
 _log = logging.getLogger(__name__)
@@ -89,10 +90,12 @@ class WSTransport:
         loop: asyncio.AbstractEventLoop,
         *,
         peer: str = "unknown",
+        principal: AuthenticatedPrincipal | None = None,
     ) -> None:
         self._ws = ws
         self._loop = loop
         self._peer = peer
+        self._principal = principal
         self._closed = False
         # Token-coalescing buffer (CF-2). Streamed token frames land here and a
         # short timer flushes the batch. The lock guards the buffer + the
@@ -102,6 +105,11 @@ class WSTransport:
         self._pending_tokens: list[str] = []
         self._token_flush_handle: asyncio.TimerHandle | None = None
         self._token_flush_armed = False
+
+    @property
+    def principal(self) -> AuthenticatedPrincipal | None:
+        """Immutable server-derived identity for this accepted connection."""
+        return self._principal
 
     @staticmethod
     def _is_streaming_frame(obj: dict) -> bool:
@@ -280,8 +288,12 @@ def _disable_nagle(ws: Any) -> None:
         _log.debug("ws TCP_NODELAY skip: %s", exc)
 
 
-async def handle_ws(ws: Any) -> None:
-    """Run one WebSocket session. Wire-compatible with ``tui_gateway.entry``."""
+async def handle_ws(
+    ws: Any,
+    *,
+    principal: AuthenticatedPrincipal | None = None,
+) -> None:
+    """Run one WebSocket session with an optional authenticated principal."""
     peer = _ws_peer_label(ws)
     transport: WSTransport | None = None
     messages = 0
@@ -298,7 +310,12 @@ async def handle_ws(ws: Any) -> None:
         _disable_nagle(ws)
         _log.info("ws accepted peer=%s", peer)
 
-        transport = WSTransport(ws, asyncio.get_running_loop(), peer=peer)
+        transport = WSTransport(
+            ws,
+            asyncio.get_running_loop(),
+            peer=peer,
+            principal=principal,
+        )
 
         # The desktop app and dashboard chat reach the agent through this WS
         # sidecar, NOT through tui_gateway.entry.main() (the stdio TUI path that
@@ -322,7 +339,10 @@ async def handle_ws(ws: Any) -> None:
                 "method": "event",
                 "params": {
                     "type": "gateway.ready",
-                    "payload": {"skin": server.resolve_skin()},
+                    "payload": {
+                        "skin": server.resolve_skin(),
+                        "principal": principal.public_dict() if principal else None,
+                    },
                 },
             }
         )

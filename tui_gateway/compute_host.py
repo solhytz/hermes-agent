@@ -350,7 +350,9 @@ class ComputeHost:
             return
         try:
             from tui_gateway import server
+            from tui_gateway.authenticated_principal_context import principal_from_frame
 
+            principal = principal_from_frame(frame.get("authenticated_principal"))
             session = self._ensure_server_session(server, frame)
             with session["history_lock"]:
                 if session.get("running"):
@@ -358,6 +360,7 @@ class ComputeHost:
                     return
                 session["running"] = True
                 session["_turn_cancel_requested"] = False
+                session["_active_principal"] = principal
                 session["last_active"] = time.time()
                 server._start_inflight_turn(session, frame.get("text") if "text" in frame else frame.get("prompt"))
             self.emit({"type": "turn.started", "sid": sid, "request_id": request_id, "started_ns": now_ns()})
@@ -376,7 +379,16 @@ class ComputeHost:
             except Exception:
                 pass
             text = frame.get("text") if "text" in frame else frame.get("prompt", "")
-            server._run_prompt_submit(request_id, sid, session, text)
+            if principal is None:
+                server._run_prompt_submit(request_id, sid, session, text)
+            else:
+                server._run_prompt_submit(
+                    request_id,
+                    sid,
+                    session,
+                    text,
+                    principal=principal,
+                )
             run_thread = session.get("_run_thread")
             if run_thread is not None and hasattr(run_thread, "join"):
                 run_thread.join()

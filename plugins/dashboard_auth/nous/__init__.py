@@ -174,6 +174,11 @@ class NousDashboardAuthProvider(DashboardAuthProvider):
         # crypto-import cost when the provider isn't activated.
         self._jwks_client: Any = None
 
+    @property
+    def client_id(self) -> str:
+        """Server-configured OAuth client identifier for principal mapping."""
+        return self._client_id
+
     # ---- public API (DashboardAuthProvider) -------------------------------
 
     def start_login(self, *, redirect_uri: str) -> LoginStart:

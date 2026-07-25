@@ -1252,7 +1252,16 @@ def _get_compute_host_supervisor(cfg: dict | None = None):
         return _compute_host_supervisor
 
 
-def _compute_host_turn_frame(rid: str, sid: str, session: dict, text: Any) -> dict:
+def _compute_host_turn_frame(
+    rid: str,
+    sid: str,
+    session: dict,
+    text: Any,
+    *,
+    principal: Any = None,
+) -> dict:
+    from tui_gateway.authenticated_principal_context import principal_to_frame
+
     with session["history_lock"]:
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
@@ -1273,6 +1282,7 @@ def _compute_host_turn_frame(rid: str, sid: str, session: dict, text: Any) -> di
         "service_tier_override": session.get("create_service_tier_override"),
         "source": _session_source(session),
         "attached_images": attached_images,
+        "authenticated_principal": principal_to_frame(principal),
     }
 
 
@@ -1343,9 +1353,22 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     _drain_queued_prompt(rid, sid, session)
 
 
-def _submit_prompt_to_compute_host(rid: str, sid: str, session: dict, text: Any) -> dict:
+def _submit_prompt_to_compute_host(
+    rid: str,
+    sid: str,
+    session: dict,
+    text: Any,
+    *,
+    principal: Any = None,
+) -> dict:
     cfg = _load_dashboard_process_isolation_config()
-    frame = _compute_host_turn_frame(rid, sid, session, text)
+    frame = _compute_host_turn_frame(
+        rid,
+        sid,
+        session,
+        text,
+        principal=principal,
+    )
 
     def _complete(done: dict) -> None:
         # submit_turn reports a synchronous pipe failure through the callback
@@ -5590,16 +5613,25 @@ def _clear_inflight_turn(session: dict) -> None:
     session["inflight_turn"] = None
 
 
-def _enqueue_prompt(session: dict, text: Any, transport: Any) -> None:
-    """Stash a message to run as the very next turn once the live one ends.
+def _enqueue_prompt(
+    session: dict,
+    text: Any,
+    transport: Any,
+    principal: Any = None,
+) -> bool:
+    """Stash a prompt and snapshot its authenticated principal.
 
-    Used when a prompt arrives mid-turn (see ``_handle_busy_submit``). A single
-    slot is kept; a second arrival is merged (lossless, mirroring the
-    consecutive-user merge in ``repair_message_sequence``) so nothing the user
-    typed is dropped. ``transport`` is pinned so the drained turn streams back to
-    the client that sent it even if the session transport is rebound meanwhile.
+    Prompts from the same principal may merge losslessly. Different principals
+    must never be collapsed into one persisted user row; the caller rejects that
+    contention and lets the other process retry after the active turn.
     """
+    if principal is None:
+        from tui_gateway.authenticated_principal_context import principal_from_transport
+
+        principal = principal_from_transport(transport)
     existing = session.get("queued_prompt")
+    if existing and existing.get("principal") != principal:
+        return False
     if (
         existing
         and isinstance(existing.get("text"), str)
@@ -5607,7 +5639,11 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any) -> None:
     ):
         prev = existing["text"]
         text = f"{prev}\n\n{text}" if prev and text else (prev or text)
-    session["queued_prompt"] = {"text": text, "transport": transport}
+    queued = {"text": text, "transport": transport}
+    if principal is not None:
+        queued["principal"] = principal
+    session["queued_prompt"] = queued
+    return True
 
 
 def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
@@ -5683,7 +5719,12 @@ def _handle_busy_submit(
     with session["history_lock"]:
         if not session.get("running"):
             return None
-        _enqueue_prompt(session, text, transport)
+        if not _enqueue_prompt(session, text, transport):
+            return _err(
+                rid,
+                4009,
+                "session is active for a different authenticated user",
+            )
         session["last_active"] = time.time()
 
     if mode != "queue":
@@ -5707,8 +5748,18 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         if queued.get("transport") is not None:
             session["transport"] = queued["transport"]
     try:
+        principal = queued.get("principal")
         if _session_uses_compute_host(session):
-            resp = _submit_prompt_to_compute_host(rid, sid, session, queued["text"])
+            if principal is None:
+                resp = _submit_prompt_to_compute_host(rid, sid, session, queued["text"])
+            else:
+                resp = _submit_prompt_to_compute_host(
+                    rid,
+                    sid,
+                    session,
+                    queued["text"],
+                    principal=principal,
+                )
             if resp.get("error"):
                 message = str(((resp.get("error") or {}).get("message")) or "queued prompt failed")
                 with session["history_lock"]:
@@ -5716,7 +5767,16 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
                     _clear_inflight_turn(session)
                 _emit("error", sid, {"message": message})
         else:
-            _run_prompt_submit(rid, sid, session, queued["text"])
+            if principal is None:
+                _run_prompt_submit(rid, sid, session, queued["text"])
+            else:
+                _run_prompt_submit(
+                    rid,
+                    sid,
+                    session,
+                    queued["text"],
+                    principal=principal,
+                )
     except Exception as exc:
         print(
             f"[tui_gateway] queued prompt dispatch failed: "
@@ -9405,6 +9465,10 @@ def _(rid, params: dict) -> dict:
     # or fallback moved the session transport to stdio.
     if (t := current_transport()) is not None:
         session["transport"] = t
+    request_transport = t or session.get("transport")
+    from tui_gateway.authenticated_principal_context import principal_from_transport
+
+    principal = principal_from_transport(request_transport)
     while True:
         busy_transport = None
         with session["history_lock"]:
@@ -9413,7 +9477,7 @@ def _(rid, params: dict) -> dict:
                 # interrupt the live turn) so it runs as the next turn. The
                 # provider interrupt itself must happen after this lock is
                 # released: a non-interruptible tool may keep it waiting.
-                busy_transport = t or session.get("transport")
+                busy_transport = request_transport
             else:
                 break
         busy_response = _handle_busy_submit(rid, sid, session, text, busy_transport)
@@ -9455,11 +9519,18 @@ def _(rid, params: dict) -> dict:
                     print(f"[tui_gateway] prompt.submit: replace_messages failed: {exc}", file=sys.stderr)
         session["running"] = True
         session["_turn_cancel_requested"] = False
+        session["_active_principal"] = principal
         session["last_active"] = time.time()
         _start_inflight_turn(session, text)
 
     if turn_isolation:
-        isolated_response = _submit_prompt_to_compute_host(rid, sid, session, text)
+        isolated_response = _submit_prompt_to_compute_host(
+            rid,
+            sid,
+            session,
+            text,
+            principal=principal,
+        )
         if not isolated_response.get("error"):
             return isolated_response
         logger.warning(
@@ -9496,7 +9567,16 @@ def _(rid, params: dict) -> dict:
                 session["running"] = False
                 _clear_inflight_turn(session)
                 return
-        _run_prompt_submit(rid, sid, session, text)
+        if principal is None:
+            _run_prompt_submit(rid, sid, session, text)
+        else:
+            _run_prompt_submit(
+                rid,
+                sid,
+                session,
+                text,
+                principal=principal,
+            )
 
     run_thread = threading.Thread(target=run_after_agent_ready, daemon=True)
     # Keep a handle so session.interrupt can tell a live turn from a stuck
@@ -9911,15 +9991,32 @@ def _start_notification_poller(sid: str, session: dict) -> threading.Event:
     return stop
 
 
-def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
+def _run_prompt_submit(
+    rid,
+    sid: str,
+    session: dict,
+    text: Any,
+    *,
+    principal: Any = None,
+) -> None:
+    from tui_gateway.authenticated_principal_context import (
+        authenticated_user_system_context,
+        bind_authenticated_principal,
+        reset_authenticated_principal,
+    )
+
     with session["history_lock"]:
         history = list(session["history"])
         history_version = int(session.get("history_version", 0))
         images = list(session.get("attached_images", []))
         session["attached_images"] = []
+        session["_active_principal"] = principal
         if not isinstance(session.get("inflight_turn"), dict):
             _start_inflight_turn(session, text)
     agent = session["agent"]
+    prior_ephemeral_system_prompt = str(
+        getattr(agent, "ephemeral_system_prompt", "") or ""
+    )
     if hasattr(agent, "clear_interrupt"):
         try:
             agent.clear_interrupt()
@@ -9929,6 +10026,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
 
     def run():
         approval_token = None
+        principal_token = None
         session_tokens = []
         home_token = None  # per-turn HERMES_HOME override for a resumed remote profile
         goal_followup = None  # set by the post-turn goal hook below
@@ -9939,6 +10037,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                 set_current_session_key,
             )
 
+            principal_token = bind_authenticated_principal(principal)
             approval_token = set_current_session_key(session["session_key"])
             session_tokens = _set_session_context(
                 session["session_key"],
@@ -9947,6 +10046,13 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
             _profile_home_str = session.get("profile_home")
             if _profile_home_str:
                 home_token = set_hermes_home_override(_profile_home_str)
+            user_system_context = authenticated_user_system_context(principal)
+            if user_system_context:
+                agent.ephemeral_system_prompt = (
+                    f"{prior_ephemeral_system_prompt}\n\n{user_system_context}"
+                    if prior_ephemeral_system_prompt
+                    else user_system_context
+                )
             # The sudo password callback is thread-local (tools.terminal_tool
             # _callback_tls), so wiring it on the build thread doesn't reach this
             # turn thread — terminal sudo prompts would fall through to /dev/tty
@@ -10381,15 +10487,22 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                     reset_current_session_key(approval_token)
             except Exception:
                 pass
+            try:
+                if principal_token is not None:
+                    reset_authenticated_principal(principal_token)
+            except Exception:
+                pass
             if home_token is not None:
                 reset_hermes_home_override(home_token)
             _clear_session_context(session_tokens)
+            agent.ephemeral_system_prompt = prior_ephemeral_system_prompt
             # Clear the per-turn interim callback so a stale closure from
             # this turn can't fire during a later turn on the same agent.
             agent.interim_assistant_callback = None
             with session["history_lock"]:
                 session["running"] = False
                 session["last_active"] = time.time()
+                session.pop("_active_principal", None)
                 _clear_inflight_turn(session)
             _emit("session.info", sid, _session_info(agent, session))
 

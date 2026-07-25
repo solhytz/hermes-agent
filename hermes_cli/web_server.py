@@ -16776,6 +16776,25 @@ def _ws_auth_mode() -> str:
     return "loopback"
 
 
+def _store_ws_authenticated_info(ws: "WebSocket", info: dict[str, Any]) -> None:
+    """Attach consumed credential metadata to this in-memory WS object."""
+    try:
+        setattr(ws.state, "hermes_authenticated_info", info)
+    except Exception:
+        # Synthetic test sockets and minimal ASGI adapters may not expose
+        # Starlette's ``state`` helper. This attribute never crosses the wire.
+        setattr(ws, "_hermes_authenticated_info", info)
+
+
+def _ws_authenticated_info(ws: "WebSocket") -> Optional[dict[str, Any]]:
+    """Return metadata attached by the successful auth check, if any."""
+    try:
+        value = getattr(ws.state, "hermes_authenticated_info", None)
+    except Exception:
+        value = getattr(ws, "_hermes_authenticated_info", None)
+    return value if isinstance(value, dict) else None
+
+
 def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
     """Validate WS-upgrade auth; return ``(reason, credential)``.
 
@@ -16825,7 +16844,8 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
         internal = ws.query_params.get("internal", "")
         if internal:
             try:
-                consume_internal_credential(internal)
+                info = consume_internal_credential(internal)
+                _store_ws_authenticated_info(ws, info)
                 return None, "internal"
             except TicketInvalid as exc:
                 audit_log(
@@ -16841,7 +16861,8 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
             return "no_credential", "none"
 
         try:
-            consume_ticket(ticket)
+            info = consume_ticket(ticket)
+            _store_ws_authenticated_info(ws, info)
             return None, "ticket"
         except TicketInvalid as exc:
             audit_log(
@@ -16856,6 +16877,10 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
     if not token:
         return "no_credential", "none"
     if hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode()):
+        _store_ws_authenticated_info(
+            ws,
+            {"user_id": "legacy-token", "provider": "legacy-token", "principal": None},
+        )
         return None, "token"
     return "token_mismatch", "token"
 
@@ -17952,9 +17977,24 @@ async def gateway_ws(ws: WebSocket) -> None:
         await ws.close(code=4403)
         return
 
+    from hermes_cli.dashboard_auth.principal import (
+        AuthenticatedPrincipal,
+        PrincipalConfigurationError,
+    )
     from tui_gateway.ws import handle_ws
 
-    await handle_ws(ws)
+    auth_info = _ws_authenticated_info(ws) or {}
+    principal_payload = auth_info.get("principal")
+    principal = None
+    if principal_payload is not None:
+        try:
+            principal = AuthenticatedPrincipal.from_ticket_dict(principal_payload)
+        except PrincipalConfigurationError:
+            _log.error("gateway WS ticket carried invalid principal metadata")
+            await ws.close(code=4403)
+            return
+
+    await handle_ws(ws, principal=principal)
 
 
 # ---------------------------------------------------------------------------

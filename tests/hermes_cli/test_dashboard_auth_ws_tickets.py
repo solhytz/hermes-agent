@@ -12,6 +12,7 @@ import threading
 import pytest
 
 from hermes_cli.dashboard_auth import ws_tickets
+from hermes_cli.dashboard_auth.principal import AuthenticatedPrincipal
 from hermes_cli.dashboard_auth.ws_tickets import (
     TTL_SECONDS,
     TicketInvalid,
@@ -39,7 +40,20 @@ class TestMintAndConsume:
         info = consume_ticket(ticket)
         assert info["user_id"] == "u1"
         assert info["provider"] == "nous"
+        assert info["principal"] is None
         assert "minted_at" in info
+
+    def test_authenticated_principal_round_trip(self):
+        principal = AuthenticatedPrincipal(
+            author_id="sam",
+            display_name="Sam",
+            profile_key="sam",
+            provider="nous",
+            subject="nous-sub-sam",
+        )
+        ticket = mint_ticket(user_id="nous-sub-sam", provider="nous", principal=principal)
+        info = consume_ticket(ticket)
+        assert info["principal"] == principal.ticket_dict()
 
     def test_ticket_has_minimum_length(self):
         # ``secrets.token_urlsafe(32)`` produces ~43 chars; enforce a floor

@@ -21,9 +21,12 @@ from fastapi.testclient import TestClient
 
 from hermes_cli import web_server
 from hermes_cli.dashboard_auth import clear_providers, register_provider
+from hermes_cli.dashboard_auth import principal as principal_mod
+from hermes_cli.dashboard_auth.principal import AuthenticatedPrincipal
 from hermes_cli.dashboard_auth.ws_tickets import (
     _reset_for_tests,
     consume_internal_credential,
+    consume_ticket,
     internal_ws_credential,
     mint_ticket,
 )
@@ -120,6 +123,55 @@ class TestWsTicketEndpoint:
         assert isinstance(body["ticket"], str)
         assert len(body["ticket"]) >= 32
         assert body["ttl_seconds"] == 30
+
+    def test_collaboration_ticket_carries_server_mapped_principal(self, gated_app, monkeypatch):
+        monkeypatch.setattr(
+            principal_mod,
+            "_load_config",
+            lambda: {
+                "dashboard": {
+                    "collaboration": {
+                        "enabled": True,
+                        "principals": {
+                            "stub-client": {
+                                "author_id": "sam",
+                                "display_name": "Sam",
+                                "profile_key": "sam",
+                            }
+                        },
+                    }
+                }
+            },
+        )
+        _logged_in(gated_app)
+        r = gated_app.post("/api/auth/ws-ticket")
+        assert r.status_code == 200
+        info = consume_ticket(r.json()["ticket"])
+        assert info["principal"] == {
+            "author_id": "sam",
+            "display_name": "Sam",
+            "profile_key": "sam",
+            "provider": "stub",
+            "subject": "stub-user-1",
+        }
+
+    def test_collaboration_ticket_fails_closed_for_unmapped_client(self, gated_app, monkeypatch):
+        monkeypatch.setattr(
+            principal_mod,
+            "_load_config",
+            lambda: {
+                "dashboard": {
+                    "collaboration": {
+                        "enabled": True,
+                        "principals": {},
+                    }
+                }
+            },
+        )
+        _logged_in(gated_app)
+        r = gated_app.post("/api/auth/ws-ticket")
+        assert r.status_code == 403
+        assert "identity" in r.json()["detail"].lower()
 
     def test_unauthenticated_returns_401_or_redirect(self, gated_app):
         r = gated_app.post("/api/auth/ws-ticket", follow_redirects=False)
@@ -228,6 +280,31 @@ class TestWsAuthOkGated:
         ticket = mint_ticket(user_id="u1", provider="stub")
         ws = _fake_ws(query={"ticket": ticket})
         assert web_server._ws_auth_ok(ws) is True
+
+    def test_ticket_principal_is_attached_and_forged_query_identity_is_ignored(self, gated_app):
+        principal = AuthenticatedPrincipal(
+            author_id="sam",
+            display_name="Sam",
+            profile_key="sam",
+            provider="stub",
+            subject="stub-user-1",
+        )
+        ticket = mint_ticket(
+            user_id="stub-user-1",
+            provider="stub",
+            principal=principal,
+        )
+        ws = _fake_ws(
+            query={
+                "ticket": ticket,
+                "author_id": "sol",
+                "display_name": "Sol",
+            }
+        )
+        assert web_server._ws_auth_ok(ws) is True
+        info = web_server._ws_authenticated_info(ws)
+        assert info is not None
+        assert info["principal"] == principal.ticket_dict()
 
     def test_consumed_ticket_rejected(self, gated_app):
         ticket = mint_ticket(user_id="u1", provider="stub")

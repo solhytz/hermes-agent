@@ -143,6 +143,7 @@ class TestConstruction:
         )
         assert p.name == "nous"
         assert p.display_name == "Nous Research"
+        assert p.client_id == "agent:inst1"
 
     def test_extracts_agent_instance_id(self):
         p = nous_plugin.NousDashboardAuthProvider(

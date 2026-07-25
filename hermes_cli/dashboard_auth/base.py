@@ -184,6 +184,15 @@ class DashboardAuthProvider(ABC):
     # supports_token.
     supports_session: bool = True
 
+    @property
+    def client_id(self) -> Optional[str]:
+        """OAuth client identifier used for server-side principal mapping.
+
+        Providers without a client identity return ``None``. Collaboration mode
+        then fails closed rather than trusting a caller-supplied substitute.
+        """
+        return None
+
     @abstractmethod
     def start_login(self, *, redirect_uri: str) -> LoginStart: ...
 

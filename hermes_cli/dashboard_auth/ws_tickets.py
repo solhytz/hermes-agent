@@ -36,6 +36,8 @@ import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from hermes_cli.dashboard_auth.principal import AuthenticatedPrincipal
+
 #: Time-to-live for newly-minted tickets in seconds. 30 s is long enough
 #: that the SPA can call ``getWsTicket()`` and immediately open the WS,
 #: short enough that a leaked ticket is uninteresting.
@@ -59,17 +61,30 @@ class TicketInvalid(Exception):
     """Ticket missing, expired, or already consumed."""
 
 
-def mint_ticket(*, user_id: str, provider: str) -> str:
-    """Generate a one-shot ticket bound to this user identity.
+def mint_ticket(
+    *,
+    user_id: str,
+    provider: str,
+    principal: Optional[AuthenticatedPrincipal] = None,
+) -> str:
+    """Generate a one-shot ticket bound to this verified identity.
 
-    The returned token is base64url, 43 bytes of entropy (32-byte random
-    seed). Stash returns the ``info`` dict to the caller on consume so the
-    WS handler can carry the identity forward into its session log.
+    ``principal`` is optional for backward compatibility. When present, its
+    provider/subject must agree with the verified session fields so a caller
+    cannot accidentally mint contradictory provenance.
     """
+    if principal is not None:
+        if principal.provider != provider or principal.subject != user_id:
+            raise ValueError("authenticated principal does not match verified ticket identity")
+        principal_info: Optional[Dict[str, str]] = principal.ticket_dict()
+    else:
+        principal_info = None
+
     ticket = secrets.token_urlsafe(32)
     info = {
         "user_id": user_id,
         "provider": provider,
+        "principal": principal_info,
         "minted_at": int(time.time()),
     }
     with _lock:
@@ -150,6 +165,7 @@ def consume_internal_credential(value: str) -> Dict[str, Any]:
     return {
         "user_id": INTERNAL_USER_ID,
         "provider": INTERNAL_PROVIDER,
+        "principal": None,
     }
 
 
