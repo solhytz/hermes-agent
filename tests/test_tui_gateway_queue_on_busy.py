@@ -77,6 +77,21 @@ def test_enqueue_rejects_cross_principal_merge():
     assert session["queued_prompt"]["principal"].author_id == "sol"
 
 
+def test_enqueue_merges_same_principal_losslessly():
+    sam = _principal("sam")
+    session = _session()
+
+    assert server._enqueue_prompt(
+        session, "first", types.SimpleNamespace(principal=sam)
+    ) is True
+    second_transport = types.SimpleNamespace(principal=sam)
+    assert server._enqueue_prompt(session, "second", second_transport) is True
+
+    assert session["queued_prompt"]["text"] == "first\n\nsecond"
+    assert session["queued_prompt"]["transport"] is second_transport
+    assert session["queued_prompt"]["principal"] == sam
+
+
 # ── _handle_busy_submit (policy) ───────────────────────────────────────────
 
 def test_busy_interrupt_mode_redirects_active_turn(monkeypatch):
@@ -100,6 +115,39 @@ def test_busy_interrupt_mode_redirects_active_turn(monkeypatch):
     assert session["inflight_turn"]["user"] == "original request"
     assert session["inflight_turn"]["corrections"] == ["redirect"]
     assert session.get("queued_prompt") is None
+
+
+def test_busy_cross_principal_submit_queues_without_redirect_or_interrupt(monkeypatch):
+    monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "interrupt")
+    calls = {"redirect": 0, "interrupt": 0}
+    agent = types.SimpleNamespace(
+        _supports_active_turn_redirect=True,
+        redirect=lambda _text: calls.__setitem__(
+            "redirect", calls["redirect"] + 1
+        ) or True,
+        interrupt=lambda: calls.__setitem__(
+            "interrupt", calls["interrupt"] + 1
+        ),
+    )
+    session = _session(
+        agent=agent,
+        running=True,
+        _active_principal=_principal("sol"),
+    )
+    sam = _principal("sam")
+
+    response = server._handle_busy_submit(
+        "r1",
+        "sid",
+        session,
+        "Sam's next turn",
+        types.SimpleNamespace(principal=sam),
+    )
+
+    assert response is not None
+    assert response["result"]["status"] == "queued"
+    assert calls == {"redirect": 0, "interrupt": 0}
+    assert session["queued_prompt"]["principal"] == sam
 
 
 

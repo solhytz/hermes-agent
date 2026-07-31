@@ -337,6 +337,7 @@ def test_compute_host_turn_end_updates_metadata_mirror(monkeypatch):
         agent_ready=threading.Event(),
         history=[{"role": "user", "content": "serving process must not read this"}],
         _compute_host_active=True,
+        _active_principal=object(),
     )
     server._sessions["iso-sid"] = session
     emitted = []
@@ -366,6 +367,7 @@ def test_compute_host_turn_end_updates_metadata_mirror(monkeypatch):
 
         assert session["session_key"] == "rotated-session-key"
         assert session["history_version"] == 4
+        assert "_active_principal" not in session
         assert session["_metadata_mirror"]["model"] == "host-model"
         info = server._session_info(None, session)
         assert info["model"] == "host-model"

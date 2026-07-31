@@ -1541,6 +1541,7 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
                 pass
         session["running"] = False
         session["last_active"] = time.time()
+        session.pop("_active_principal", None)
         _clear_inflight_turn(session)
     if is_error:
         message = str(frame.get("message") or "compute host turn failed")
@@ -7139,6 +7140,9 @@ def _handle_busy_submit(
     unwinding the turn) redirected the live turn with next-turn text — queue
     semantics betrayed by a millisecond race the user can't see.
     """
+    from tui_gateway.authenticated_principal_context import principal_from_transport
+
+    incoming_principal = principal_from_transport(transport)
     mode = "queue" if queued else _load_busy_input_mode()
     agent = session.get("agent")
     with session["history_lock"]:
@@ -7146,6 +7150,16 @@ def _handle_busy_submit(
             # The turn ended between prompt.submit's first busy check and this
             # helper. Let the caller retry and claim the now-idle session.
             return None
+        active_principal = session.get("_active_principal")
+    cross_principal = (
+        active_principal != incoming_principal
+        and (active_principal is not None or incoming_principal is not None)
+    )
+    if cross_principal:
+        # A different authenticated user owns the active turn. Their prompt may
+        # become a separately attributed next turn, but must never redirect,
+        # steer, or interrupt the current user's work.
+        mode = "queue"
     text_only = _is_text_only_busy_payload(text)
     plain_text = _coerce_message_text(text).strip() if text_only else ""
     if mode == "steer" and text_only and plain_text and agent is not None and hasattr(agent, "steer"):
@@ -7181,7 +7195,12 @@ def _handle_busy_submit(
     with session["history_lock"]:
         if not session.get("running"):
             return None
-        if not _enqueue_prompt(session, text, transport):
+        if not _enqueue_prompt(
+            session,
+            text,
+            transport,
+            principal=incoming_principal,
+        ):
             return _err(
                 rid,
                 4009,
@@ -7226,6 +7245,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
                 message = str(((resp.get("error") or {}).get("message")) or "queued prompt failed")
                 with session["history_lock"]:
                     session["running"] = False
+                    session.pop("_active_principal", None)
                     _clear_inflight_turn(session)
                 _emit("error", sid, {"message": message})
         else:
@@ -7247,6 +7267,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         )
         with session["history_lock"]:
             session["running"] = False
+            session.pop("_active_principal", None)
     return True
 
 
