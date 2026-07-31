@@ -2024,9 +2024,20 @@ def _is_verification_artifact_cleanup(command: str) -> bool:
         return False
 
     operand = argv[2]
-    temp_dir = os.path.realpath(tempfile.gettempdir())
+    raw_temp_dir = os.path.abspath(tempfile.gettempdir())
+    temp_dir = os.path.realpath(raw_temp_dir)
     basename = os.path.basename(operand)
-    if operand != os.path.join(temp_dir, basename):
+    operand_dir = os.path.dirname(operand)
+
+    # macOS exposes /tmp as a system symlink to /private/tmp. Accept that one
+    # OS-owned alias without broadening the exemption to arbitrary symlinked
+    # temp directories; the test below still requires the canonical target.
+    allowed_operand_dirs = {temp_dir}
+    if raw_temp_dir == "/tmp" and temp_dir == "/private/tmp":
+        allowed_operand_dirs.add(raw_temp_dir)
+    if operand_dir not in allowed_operand_dirs:
+        return False
+    if operand != os.path.join(operand_dir, basename):
         return False
 
     target = os.path.realpath(operand)
