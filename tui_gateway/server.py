@@ -148,6 +148,9 @@ _db_error: str | None = None
 _stdout_lock = threading.Lock()
 _cfg_lock = threading.Lock()
 _sessions_lock = threading.RLock()  # reentrant: _close_session_by_id may run under callers that already hold it
+# Lease ids remain live while a popped session completes final persistence.
+# The orphan reaper runs concurrently and otherwise cannot see them in _sessions.
+_finalizing_active_session_lease_ids: set[str] = set()
 _prompt_lock = threading.Lock()
 _cfg_cache: dict | None = None
 _cfg_mtime: float | None = None
@@ -498,40 +501,56 @@ def _notify_session_boundary(
         pass
 
 
+@contextlib.contextmanager
+def _active_session_registry_scope(session: dict | None):
+    """Bind active-session registry operations to the session's profile."""
+    home_token = None
+    try:
+        profile_home = str((session or {}).get("profile_home") or "").strip()
+        if profile_home:
+            home_token = set_hermes_home_override(profile_home)
+        yield
+    finally:
+        if home_token is not None:
+            reset_hermes_home_override(home_token)
+
+
 def _claim_active_session_slot(
     session_key: str,
     *,
     live_session_id: str,
     surface: str = "tui",
+    session: dict | None = None,
 ) -> tuple[Any, str | None]:
     config = None
-    try:
-        from hermes_cli.active_sessions import try_acquire_active_session
-
-        config = _load_cfg()
-
-        return try_acquire_active_session(
-            session_id=session_key,
-            surface=surface,
-            config=config,
-            metadata={"live_session_id": live_session_id},
-        )
-    except Exception as exc:
-        logger.warning("Failed to claim active session slot: %s", exc)
+    with _active_session_registry_scope(session):
         try:
-            from hermes_cli.active_sessions import (
-                exclusive_session_unavailable_message,
-                resolve_exclusive_durable_sessions,
-            )
+            from hermes_cli.active_sessions import try_acquire_active_session
 
-            if resolve_exclusive_durable_sessions(config):
-                return None, exclusive_session_unavailable_message()
-        except Exception:
-            logger.debug(
-                "Failed to resolve exclusive session policy",
-                exc_info=True,
+            config = _load_cfg()
+
+            return try_acquire_active_session(
+                session_id=session_key,
+                surface=surface,
+                config=config,
+                metadata={"live_session_id": live_session_id},
             )
-        return None, None
+        except Exception as exc:
+            logger.warning("Failed to claim active session slot: %s", exc)
+            try:
+                from hermes_cli.active_sessions import (
+                    exclusive_session_unavailable_message,
+                    resolve_exclusive_durable_sessions,
+                )
+
+                if resolve_exclusive_durable_sessions(config):
+                    return None, exclusive_session_unavailable_message()
+            except Exception:
+                logger.debug(
+                    "Failed to resolve exclusive session policy",
+                    exc_info=True,
+                )
+            return None, None
 
 
 def _ensure_active_session_slot(sid: str, session: dict) -> str | None:
@@ -554,11 +573,53 @@ def _ensure_active_session_slot(sid: str, session: dict) -> str | None:
         str(session.get("session_key") or ""),
         live_session_id=sid,
         surface=_session_source(session),
+        session=session,
     )
     if limit_message is not None:
         return limit_message
     session["active_session_lease"] = lease
     return None
+
+
+def _exclusive_durable_sessions_enabled(session: dict | None = None) -> bool:
+    """Resolve the exclusive-writer policy in the session's profile scope."""
+    try:
+        with _active_session_registry_scope(session):
+            from hermes_cli.active_sessions import resolve_exclusive_durable_sessions
+
+            return resolve_exclusive_durable_sessions(_load_cfg())
+    except Exception:
+        logger.warning(
+            "Failed to resolve exclusive durable-session policy during finalization",
+            exc_info=True,
+        )
+        # Finalization is destructive to the session lifecycle. If policy
+        # resolution breaks, fail closed rather than risk ending a row owned by
+        # another process.
+        return True
+
+
+def _session_has_durable_write_authority(session: dict) -> bool:
+    """Return whether this live UI record may mutate its durable transcript.
+
+    With exclusive ownership disabled, preserve the legacy behavior. With it
+    enabled, only the process holding the durable session's live lease may
+    flush or end the row. A resumed duplicate that lost the first-turn claim is
+    a read-only viewer and must not finalize another process's active session.
+    """
+    lease = session.get("active_session_lease")
+    agent = session.get("agent")
+    durable_session_id = str(
+        getattr(agent, "session_id", None) or session.get("session_key") or ""
+    )
+    if (
+        lease is not None
+        and bool(getattr(lease, "exclusive_durable_sessions", False))
+        and not bool(getattr(lease, "released", False))
+        and str(getattr(lease, "session_id", "") or "") == durable_session_id
+    ):
+        return True
+    return not _exclusive_durable_sessions_enabled(session)
 
 
 def _release_active_session_slot(session: dict | None) -> None:
@@ -568,7 +629,8 @@ def _release_active_session_slot(session: dict | None) -> None:
     if lease is None:
         return
     try:
-        lease.release()
+        with _active_session_registry_scope(session):
+            lease.release()
     except Exception:
         logger.debug("Failed to release active session slot", exc_info=True)
 
@@ -587,11 +649,13 @@ def _transfer_active_session_slot(
     try:
         from hermes_cli.active_sessions import transfer_active_session
 
-        if transfer_active_session(
-            lease,
-            session_id=new_session_id,
-            metadata={"live_session_id": sid},
-        ):
+        with _active_session_registry_scope(session):
+            transferred = transfer_active_session(
+                lease,
+                session_id=new_session_id,
+                metadata={"live_session_id": sid},
+            )
+        if transferred:
             return True
     except Exception:
         logger.debug("Failed to transfer active session slot", exc_info=True)
@@ -605,12 +669,14 @@ def _transfer_active_session_slot(
         new_session_id,
         live_session_id=sid,
         surface=_session_source(session),
+        session=session,
     )
     if new_lease is not None:
         old_lease = session.pop("active_session_lease", None)
         if old_lease is not None:
             try:
-                old_lease.release()
+                with _active_session_registry_scope(session):
+                    old_lease.release()
             except Exception:
                 logger.debug("Failed to release stale active session slot", exc_info=True)
         session["active_session_lease"] = new_lease
@@ -675,7 +741,26 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     if not session or session.get("_finalized"):
         return
     session["_finalized"] = True
-    _release_active_session_slot(session)
+    durable_write_authorized = _session_has_durable_write_authority(session)
+    try:
+        _finalize_session_body(
+            session,
+            end_reason=end_reason,
+            durable_write_authorized=durable_write_authorized,
+        )
+    finally:
+        # Keep the ownership fence in place through the final SQLite flush and
+        # end_session() call. Releasing first lets another process acquire the
+        # same durable row while this process is still mutating it.
+        _release_active_session_slot(session)
+
+
+def _finalize_session_body(
+    session: dict,
+    *,
+    end_reason: str,
+    durable_write_authorized: bool,
+) -> None:
     stop_event = session.get("_notif_stop")
     if stop_event is not None:
         stop_event.set()
@@ -699,7 +784,23 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     # failure). Markers persist the genuinely-unflushed tail without duplicating
     # durable rows (including a resumed-but-not-run session's already-in-DB
     # transcript, which stays in ``session["history"]`` only).
-    if agent is not None and hasattr(agent, "_persist_session"):
+    if not durable_write_authorized:
+        # _teardown_session() calls AIAgent.close() after this guarded body.
+        # close() normally ends agent.session_id with reason="agent_close", so
+        # an unowned duplicate must opt out there as well or it can bypass this
+        # ownership fence after the finalizer returns.
+        if agent is not None:
+            try:
+                agent._end_session_on_close = False
+            except Exception:
+                pass
+        logger.info(
+            "Skipping durable TUI finalization without the exclusive session lease: "
+            "session_id=%s reason=%s",
+            getattr(agent, "session_id", None) or session.get("session_key"),
+            end_reason,
+        )
+    if durable_write_authorized and agent is not None and hasattr(agent, "_persist_session"):
         snapshot = getattr(agent, "_session_messages", None)
         if snapshot:
             try:
@@ -712,8 +813,9 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     # interrupted=True so crash‑recovery plugins can flush buffers,
     # persist state, or close connections before the gateway exits.
     # Mirrors cli.py's atexit handler that fires the same hook when
-    # the user Ctrl‑C's mid‑turn.
-    if agent is not None:
+    # the user Ctrl‑C's mid‑turn. A read-only duplicate does not own the
+    # durable lifecycle and must not emit durable hooks or memory commits.
+    if durable_write_authorized and agent is not None:
         try:
             from hermes_cli.lifecycle import invoke_hook
 
@@ -729,7 +831,12 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
         except Exception:
             pass
 
-    if agent is not None and history and hasattr(agent, "commit_memory_session"):
+    if (
+        durable_write_authorized
+        and agent is not None
+        and history
+        and hasattr(agent, "commit_memory_session")
+    ):
         try:
             agent.commit_memory_session(history)
         except Exception:
@@ -737,14 +844,17 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
 
     session_key = session.get("session_key")
     session_id = getattr(agent, "session_id", None) or session_key
-    _notify_session_boundary("on_session_finalize", session_id, _session_source(session))
+    if durable_write_authorized:
+        _notify_session_boundary(
+            "on_session_finalize", session_id, _session_source(session)
+        )
 
     # Mark session ended in DB so it doesn't linger as a ghost row in /resume.
     # Use session_id (from agent.session_id) not session_key — after compression,
     # session_key may be stale (the ended parent) while session_id is the live
     # continuation. Fix for #20001.
-    _tui_owns_lifecycle = True
-    if session_id:
+    _tui_owns_lifecycle = durable_write_authorized
+    if durable_write_authorized and session_id:
         try:
             # End the row in the *session's* profile state.db (app-global
             # remote mode), not the launch profile's shared handle.
@@ -762,6 +872,15 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
                     _tui_owns_lifecycle = not _is_gateway_owned_source(source)
                     if _tui_owns_lifecycle:
                         db.end_session(session_id, end_reason)
+        except Exception:
+            pass
+
+    # Gateway-owned rows are read-only from this TUI lifecycle. The guarded
+    # db.end_session() above is not enough: _teardown_session() calls
+    # AIAgent.close() next, and close() independently ends agent.session_id.
+    if not _tui_owns_lifecycle and agent is not None:
+        try:
+            agent._end_session_on_close = False
         except Exception:
             pass
 
@@ -864,6 +983,14 @@ def _pop_session_by_id(sid: str) -> dict | None:
     """
     with _sessions_lock:
         session = _sessions.pop(sid, None)
+        if session is not None:
+            lease = session.get("active_session_lease")
+            lease_id = str(getattr(lease, "lease_id", "") or "")
+            if lease_id:
+                # Keep this lease visible to _reclaim_orphaned_leases() while
+                # teardown persists and ends the row outside the registry lock.
+                _finalizing_active_session_lease_ids.add(lease_id)
+                session["_teardown_lease_id"] = lease_id
     if session is None:
         return None
     # The session is already out of _sessions here, so downstream teardown
@@ -879,8 +1006,15 @@ def _teardown_popped_session(
     """Finish a close after the caller has atomically detached the session."""
     if session is None:
         return False
-    _teardown_session(session, end_reason=end_reason)
-    return True
+    lease_id = str(session.get("_teardown_lease_id") or "")
+    try:
+        _teardown_session(session, end_reason=end_reason)
+        return True
+    finally:
+        if lease_id:
+            with _sessions_lock:
+                _finalizing_active_session_lease_ids.discard(lease_id)
+            session.pop("_teardown_lease_id", None)
 
 
 def _close_session_by_id(sid: str, *, end_reason: str = "tui_close") -> bool:
@@ -1050,6 +1184,7 @@ def _reclaim_orphaned_leases() -> None:
                 for session in _sessions.values()
                 if (lease := session.get("active_session_lease")) is not None
             }
+            live.update(_finalizing_active_session_lease_ids)
         if dropped := release_orphaned_leases(
             live,
             strict=resolve_exclusive_durable_sessions(_load_cfg()),
@@ -7012,6 +7147,16 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
         clear_turn_marker(home, session_key)
         return None
     if session.get("_auto_continue_scheduled"):
+        return None
+    # Auto-continue is a real durable turn even though no user submitted a new
+    # prompt. Claim the same ownership fence as prompt.submit before scheduling
+    # it; otherwise two cold-resumed windows can both recover into one row.
+    if (limit_message := _ensure_active_session_slot(sid, session)) is not None:
+        logger.warning(
+            "auto-continue blocked before durable write: session=%s reason=%s",
+            session_key,
+            limit_message,
+        )
         return None
     session["_auto_continue_scheduled"] = True
     attempt = marker["attempts"] + 1

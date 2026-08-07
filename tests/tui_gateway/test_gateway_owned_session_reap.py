@@ -10,7 +10,11 @@ loops.  The TUI is only a viewer of those sessions.
 
 from unittest.mock import MagicMock, patch
 
-from tui_gateway.server import _finalize_session, _is_gateway_owned_source
+from tui_gateway.server import (
+    _finalize_session,
+    _is_gateway_owned_source,
+    _teardown_session,
+)
 
 
 class TestIsGatewayOwnedSource:
@@ -58,6 +62,44 @@ class TestFinalizeSkipsGatewaySessions:
 
         _finalize_session(_make_session(), end_reason="ws_orphan_reap")
 
+        db.end_session.assert_not_called()
+
+    @patch("tui_gateway.server._get_db")
+    def test_gateway_session_teardown_cannot_end_via_agent_close(self, mock_get_db):
+        """The AIAgent.close() stage must preserve a gateway-owned row too."""
+        db = MagicMock()
+        db.get_session.return_value = {"id": "sess_1", "source": "telegram"}
+        mock_get_db.return_value = db
+        agent = MagicMock()
+        agent.session_id = "sess_1"
+        agent._session_messages = []
+        agent._end_session_on_close = True
+
+        def _close():
+            if agent._end_session_on_close:
+                db.end_session("sess_1", "agent_close")
+
+        agent.close.side_effect = _close
+        session = {
+            "agent": agent,
+            "history": [],
+            "history_lock": None,
+            "session_key": "sess_1",
+        }
+
+        with (
+            patch(
+                "tui_gateway.server._session_has_durable_write_authority",
+                return_value=True,
+            ),
+            patch("tui_gateway.server._notify_session_boundary"),
+            patch("tools.async_delegation.interrupt_for_session"),
+            patch("tools.approval.unregister_gateway_notify"),
+        ):
+            _teardown_session(session, end_reason="ws_orphan_reap")
+
+        assert agent._end_session_on_close is False
+        agent.close.assert_called_once_with()
         db.end_session.assert_not_called()
 
 
