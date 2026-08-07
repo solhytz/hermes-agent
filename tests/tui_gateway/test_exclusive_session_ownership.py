@@ -250,14 +250,25 @@ def test_exclusive_finalize_holds_lease_until_after_durable_writes(monkeypatch):
     def session_db(_session):
         yield DB()
 
-    agent = SimpleNamespace(
-        session_id="shared-session",
-        model="test",
-        platform="tui",
-        _session_messages=[{"role": "user", "content": "new durable tail"}],
-        _persist_session=lambda _snapshot: events.append(("persist",)),
-        commit_memory_session=lambda _history: None,
-    )
+    class Agent:
+        session_id = "shared-session"
+        model = "test"
+        platform = "tui"
+        _session_messages = [{"role": "user", "content": "new durable tail"}]
+        _end_session_on_close = True
+
+        def _persist_session(self, _snapshot):
+            events.append(("persist",))
+
+        def commit_memory_session(self, _history):
+            return None
+
+        def close(self):
+            events.append(("close",))
+            if self._end_session_on_close:
+                events.append(("end", self.session_id, "agent_close"))
+
+    agent = Agent()
     session = {
         "active_session_lease": Lease(),
         "agent": agent,
@@ -269,11 +280,13 @@ def test_exclusive_finalize_holds_lease_until_after_durable_writes(monkeypatch):
     monkeypatch.setattr(server, "_session_db", session_db)
     _quiet_finalize_side_effects(monkeypatch)
 
-    server._finalize_session(session, end_reason="tui_shutdown")
+    server._teardown_session(session, end_reason="tui_shutdown")
 
     assert events == [
         ("persist",),
         ("end", "shared-session", "tui_shutdown"),
         ("release",),
+        ("close",),
     ]
+    assert agent._end_session_on_close is False
     assert "active_session_lease" not in session

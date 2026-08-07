@@ -742,6 +742,17 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
         return
     session["_finalized"] = True
     durable_write_authorized = _session_has_durable_write_authority(session)
+    agent = session.get("agent")
+    if agent is not None:
+        try:
+            # _finalize_session owns the durable lifecycle decision. AIAgent.close()
+            # still performs in-process cleanup afterwards, but must not issue a
+            # second end_session() after this function releases the lease. If the
+            # guarded DB write below fails, leave the row open rather than fall
+            # back to an unfenced close-time mutation.
+            agent._end_session_on_close = False
+        except Exception:
+            pass
     try:
         _finalize_session_body(
             session,
