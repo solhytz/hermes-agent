@@ -21,6 +21,10 @@ from hermes_constants import get_hermes_home
 logger = logging.getLogger(__name__)
 
 
+class ActiveSessionRegistryError(RuntimeError):
+    """Raised when exclusive ownership cannot trust its lease registry."""
+
+
 def coerce_max_concurrent_sessions(value: Any, key: str = "max_concurrent_sessions") -> Optional[int]:
     """Return a positive integer cap, or None when disabled/invalid."""
     if value is None:
@@ -68,6 +72,46 @@ def resolve_max_concurrent_sessions(config: Any) -> Optional[int]:
     else:
         raw = getattr(config, "max_concurrent_sessions", None)
     return coerce_max_concurrent_sessions(raw, key=key)
+
+
+def _coerce_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return False
+
+
+def resolve_exclusive_durable_sessions(config: Any) -> bool:
+    """Return whether each durable transcript must have one live writer."""
+    if not isinstance(config, dict):
+        return _coerce_bool(getattr(config, "exclusive_durable_sessions", False))
+    if "exclusive_durable_sessions" in config:
+        return _coerce_bool(config.get("exclusive_durable_sessions"))
+    gateway_cfg = config.get("gateway")
+    if isinstance(gateway_cfg, dict):
+        return _coerce_bool(gateway_cfg.get("exclusive_durable_sessions"))
+    return False
+
+
+def durable_session_conflict_message(
+    entries: Optional[list[dict[str, Any]]] = None,
+) -> str:
+    held = summarize_holders(entries or [])
+    owner = f" Active owner: {held}." if held else ""
+    return (
+        "This session is already active in another Hermes process."
+        f"{owner} Close it there or start a new session instead."
+    )
+
+
+def exclusive_session_unavailable_message() -> str:
+    return (
+        "Hermes could not enforce exclusive session ownership. "
+        "The turn was blocked before writing; check ~/.hermes/runtime/active_sessions.*."
+    )
 
 
 def format_age(seconds: float) -> str:
@@ -179,18 +223,28 @@ class _FileLock:
             self._fh = None
 
 
-def _read_entries(path: Path) -> list[dict[str, Any]]:
+def _read_entries(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except FileNotFoundError:
         return []
-    except Exception:
+    except Exception as exc:
         logger.warning("Ignoring corrupt active session registry at %s", path)
+        if strict:
+            raise ActiveSessionRegistryError(
+                "active session registry is unreadable"
+            ) from exc
         return []
     entries = data.get("entries") if isinstance(data, dict) else data
     if not isinstance(entries, list):
+        if strict:
+            raise ActiveSessionRegistryError("active session registry is malformed")
         return []
+    if strict and any(not isinstance(entry, dict) for entry in entries):
+        raise ActiveSessionRegistryError(
+            "active session registry contains malformed entries"
+        )
     return [entry for entry in entries if isinstance(entry, dict)]
 
 
@@ -261,6 +315,7 @@ class ActiveSessionLease:
     surface: str
     enabled: bool = True
     released: bool = False
+    exclusive_durable_sessions: bool = False
 
     def release(self) -> None:
         if self.released or not self.enabled:
@@ -277,12 +332,14 @@ def try_acquire_active_session(
 ) -> tuple[Optional[ActiveSessionLease], Optional[str]]:
     """Acquire an active-session slot.
 
-    Returns ``(lease, None)`` on success.  When the cap is disabled, the lease is
-    a no-op object so callers can unconditionally call ``release()``.
+    Returns ``(lease, None)`` on success. When both the cap and exclusive
+    ownership are disabled, the lease is a no-op object so callers can
+    unconditionally call ``release()``.
     """
     max_sessions = resolve_max_concurrent_sessions(config)
+    exclusive_durable_sessions = resolve_exclusive_durable_sessions(config)
     lease_id = uuid.uuid4().hex
-    if max_sessions is None:
+    if max_sessions is None and not exclusive_durable_sessions:
         return ActiveSessionLease(
             lease_id=lease_id,
             session_id=session_id,
@@ -299,6 +356,7 @@ def try_acquire_active_session(
         "process_start_time": _process_start_time(os.getpid()),
         "started_at": now,
         "updated_at": now,
+        "exclusive_durable_sessions": bool(exclusive_durable_sessions),
     }
     if metadata:
         entry["metadata"] = {
@@ -306,31 +364,55 @@ def try_acquire_active_session(
         }
 
     state_path = _state_path()
-    with _FileLock(_lock_path()):
-        raw_entries = _read_entries(state_path)
-        entries = _prune_dead(raw_entries)
-        pruned = len(raw_entries) - len(entries)
-        if pruned:
-            logger.info("Pruned %d stale active session lease(s)", pruned)
-        active_count = len(entries)
-        if active_count >= max_sessions:
+    try:
+        with _FileLock(_lock_path()):
+            raw_entries = _read_entries(
+                state_path,
+                strict=exclusive_durable_sessions,
+            )
+            entries = _prune_dead(raw_entries)
+            pruned = len(raw_entries) - len(entries)
+            if pruned:
+                logger.info("Pruned %d stale active session lease(s)", pruned)
+            if exclusive_durable_sessions:
+                owners = [
+                    existing
+                    for existing in entries
+                    if str(existing.get("session_id") or "") == str(session_id)
+                ]
+                if owners:
+                    _write_entries(state_path, entries)
+                    logger.info(
+                        "Durable session already has a live owner: session_id=%s surface=%s",
+                        session_id,
+                        surface,
+                    )
+                    return None, durable_session_conflict_message(owners)
+            active_count = len(entries)
+            if max_sessions is not None and active_count >= max_sessions:
+                _write_entries(state_path, entries)
+                logger.info(
+                    "Active session limit reached: active=%d max=%d surface=%s",
+                    active_count,
+                    max_sessions,
+                    surface,
+                )
+                return None, active_session_limit_message(
+                    active_count, max_sessions, entries
+                )
+            entries.append(entry)
             _write_entries(state_path, entries)
-            logger.info(
-                "Active session limit reached: active=%d max=%d surface=%s",
-                active_count,
-                max_sessions,
-                surface,
-            )
-            return None, active_session_limit_message(
-                active_count, max_sessions, entries
-            )
-        entries.append(entry)
-        _write_entries(state_path, entries)
+    except Exception as exc:
+        if exclusive_durable_sessions:
+            logger.warning("Exclusive session registry unavailable: %s", exc)
+            return None, exclusive_session_unavailable_message()
+        raise
 
     return ActiveSessionLease(
         lease_id=lease_id,
         session_id=str(session_id),
         surface=str(surface),
+        exclusive_durable_sessions=bool(exclusive_durable_sessions),
     ), None
 
 
@@ -338,7 +420,12 @@ def release_active_session(lease: ActiveSessionLease) -> None:
     state_path = _state_path()
     try:
         with _FileLock(_lock_path()):
-            entries = _prune_dead(_read_entries(state_path))
+            entries = _prune_dead(
+                _read_entries(
+                    state_path,
+                    strict=lease.exclusive_durable_sessions,
+                )
+            )
             kept = [
                 entry
                 for entry in entries
@@ -368,7 +455,20 @@ def transfer_active_session(
 
     state_path = _state_path()
     with _FileLock(_lock_path()):
-        entries = _prune_dead(_read_entries(state_path))
+        entries = _prune_dead(
+            _read_entries(
+                state_path,
+                strict=lease.exclusive_durable_sessions,
+            )
+        )
+        if lease.exclusive_durable_sessions:
+            for entry in entries:
+                if str(entry.get("lease_id") or "") == lease.lease_id:
+                    continue
+                if str(entry.get("session_id") or "") != new_session_id:
+                    continue
+                _write_entries(state_path, entries)
+                return False
         updated = False
         for entry in entries:
             if str(entry.get("lease_id") or "") != lease.lease_id:
@@ -387,7 +487,11 @@ def transfer_active_session(
         return updated
 
 
-def release_orphaned_leases(live_lease_ids: set[str]) -> int:
+def release_orphaned_leases(
+    live_lease_ids: set[str],
+    *,
+    strict: bool = False,
+) -> int:
     """Drop this process's registry entries that no live session owns.
 
     ``_prune_dead`` only reclaims leases whose owning process died. A server
@@ -404,7 +508,7 @@ def release_orphaned_leases(live_lease_ids: set[str]) -> int:
     if not state_path.exists():
         return 0
     with _FileLock(_lock_path()):
-        entries = _prune_dead(_read_entries(state_path))
+        entries = _prune_dead(_read_entries(state_path, strict=strict))
         kept = [
             entry
             for entry in entries
@@ -417,10 +521,10 @@ def release_orphaned_leases(live_lease_ids: set[str]) -> int:
     return dropped
 
 
-def active_session_registry_snapshot() -> list[dict[str, Any]]:
+def active_session_registry_snapshot(*, strict: bool = False) -> list[dict[str, Any]]:
     """Return the pruned active-session registry for diagnostics/tests."""
     state_path = _state_path()
     with _FileLock(_lock_path()):
-        entries = _prune_dead(_read_entries(state_path))
+        entries = _prune_dead(_read_entries(state_path, strict=strict))
         _write_entries(state_path, entries)
         return entries

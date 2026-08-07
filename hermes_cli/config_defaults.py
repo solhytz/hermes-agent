@@ -23,6 +23,10 @@ DEFAULT_CONFIG = {
     # Global active chat session cap across CLI, TUI/dashboard, and messaging.
     # None/0 = unbounded.
     "max_concurrent_sessions": None,
+    # When enabled, one live process owns each durable transcript. A second
+    # CLI, TUI, desktop, or gateway process is blocked before it can create a
+    # split-brain turn. Different durable sessions remain fully concurrent.
+    "exclusive_durable_sessions": False,
     # Soft LRU cap on in-memory TUI/desktop/dashboard sessions. When more than
     # this many are live, the gateway evicts the least-recently-active DETACHED
     # sessions (no live client) so accumulated agents don't pile up under memory

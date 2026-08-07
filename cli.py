@@ -4734,6 +4734,24 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             )
         except Exception as exc:
             logger.warning("Failed to claim active session slot: %s", exc)
+            try:
+                from hermes_cli.active_sessions import (
+                    exclusive_session_unavailable_message,
+                    resolve_exclusive_durable_sessions,
+                )
+
+                if resolve_exclusive_durable_sessions(self.config):
+                    message = exclusive_session_unavailable_message()
+                    if stderr:
+                        print(message, file=sys.stderr)
+                    else:
+                        self._console_print(f"[bold red]{message}[/]")
+                    return False
+            except Exception:
+                logger.debug(
+                    "Failed to resolve exclusive session policy",
+                    exc_info=True,
+                )
             return True
         if message:
             if stderr:

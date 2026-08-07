@@ -8154,6 +8154,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         local_limit_message = self._active_session_limit_message(session_key)
         if local_limit_message is not None:
             return None, local_limit_message
+        config = getattr(self, "config", None)
         try:
             from hermes_cli.active_sessions import try_acquire_active_session
 
@@ -8161,7 +8162,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return try_acquire_active_session(
                 session_id=session_key,
                 surface=f"gateway:{platform}",
-                config=getattr(self, "config", None),
+                config=config,
                 metadata={
                     "platform": platform,
                     "chat_id": getattr(source, "chat_id", "") or "",
@@ -8170,6 +8171,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
         except Exception as exc:
             logger.warning("Failed to claim active session slot: %s", exc)
+            try:
+                from hermes_cli.active_sessions import (
+                    exclusive_session_unavailable_message,
+                    resolve_exclusive_durable_sessions,
+                )
+
+                if resolve_exclusive_durable_sessions(config):
+                    return None, exclusive_session_unavailable_message()
+            except Exception:
+                logger.debug(
+                    "Failed to resolve exclusive session policy",
+                    exc_info=True,
+                )
             return None, None
 
     @staticmethod

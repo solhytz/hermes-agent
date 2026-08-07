@@ -240,6 +240,18 @@ class TestGatewayConfigRoundtrip:
             for record in caplog.records
         )
 
+    def test_exclusive_durable_sessions_roundtrip_and_nested_fallback(self):
+        top_level = GatewayConfig.from_dict(
+            {"exclusive_durable_sessions": True}
+        )
+        nested = GatewayConfig.from_dict(
+            {"gateway": {"exclusive_durable_sessions": True}}
+        )
+
+        assert top_level.exclusive_durable_sessions is True
+        assert nested.exclusive_durable_sessions is True
+        assert top_level.to_dict()["exclusive_durable_sessions"] is True
+
 
     def test_roundtrip_preserves_unauthorized_dm_behavior(self):
         config = GatewayConfig(

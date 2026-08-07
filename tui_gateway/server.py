@@ -504,17 +504,33 @@ def _claim_active_session_slot(
     live_session_id: str,
     surface: str = "tui",
 ) -> tuple[Any, str | None]:
+    config = None
     try:
         from hermes_cli.active_sessions import try_acquire_active_session
+
+        config = _load_cfg()
 
         return try_acquire_active_session(
             session_id=session_key,
             surface=surface,
-            config=_load_cfg(),
+            config=config,
             metadata={"live_session_id": live_session_id},
         )
     except Exception as exc:
         logger.warning("Failed to claim active session slot: %s", exc)
+        try:
+            from hermes_cli.active_sessions import (
+                exclusive_session_unavailable_message,
+                resolve_exclusive_durable_sessions,
+            )
+
+            if resolve_exclusive_durable_sessions(config):
+                return None, exclusive_session_unavailable_message()
+        except Exception:
+            logger.debug(
+                "Failed to resolve exclusive session policy",
+                exc_info=True,
+            )
         return None, None
 
 
@@ -1023,7 +1039,10 @@ def _reap_idle_sessions() -> None:
 def _reclaim_orphaned_leases() -> None:
     """Hand the registry the lease ids we still own so it can drop the rest."""
     try:
-        from hermes_cli.active_sessions import release_orphaned_leases
+        from hermes_cli.active_sessions import (
+            release_orphaned_leases,
+            resolve_exclusive_durable_sessions,
+        )
 
         with _sessions_lock:
             live = {
@@ -1031,7 +1050,10 @@ def _reclaim_orphaned_leases() -> None:
                 for session in _sessions.values()
                 if (lease := session.get("active_session_lease")) is not None
             }
-        if dropped := release_orphaned_leases(live):
+        if dropped := release_orphaned_leases(
+            live,
+            strict=resolve_exclusive_durable_sessions(_load_cfg()),
+        ):
             logger.info("Reclaimed %d orphaned active-session lease(s)", dropped)
     except Exception:
         logger.debug("orphaned lease reclaim failed", exc_info=True)
