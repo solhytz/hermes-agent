@@ -9,7 +9,7 @@ from tui_gateway import server
 def test_tui_exclusive_registry_failure_blocks_turn(monkeypatch):
     monkeypatch.setattr(
         server,
-        "_load_cfg",
+        "_load_active_session_config",
         lambda: {"exclusive_durable_sessions": True},
     )
 
@@ -41,7 +41,7 @@ def test_profile_scoped_registry_claim_and_release(monkeypatch, tmp_path):
             seen["release_home"] = str(get_hermes_home_override() or "")
             self.released = True
 
-    def _load_cfg():
+    def _load_active_session_config():
         seen["claim_home"] = str(get_hermes_home_override() or "")
         return {"exclusive_durable_sessions": True}
 
@@ -49,7 +49,9 @@ def test_profile_scoped_registry_claim_and_release(monkeypatch, tmp_path):
         seen["config"] = kwargs["config"]
         return Lease(), None
 
-    monkeypatch.setattr(server, "_load_cfg", _load_cfg)
+    monkeypatch.setattr(
+        server, "_load_active_session_config", _load_active_session_config
+    )
     monkeypatch.setattr(active_sessions, "try_acquire_active_session", _claim)
     session = {
         "session_key": "profile-session",
@@ -110,16 +112,17 @@ def test_popped_session_lease_remains_live_until_teardown_finishes(monkeypatch):
         "active_session_lease": lease,
         "session_key": "closing-session",
     }
-    seen = {}
+    seen = {"calls": []}
 
     def _release_orphans(live_lease_ids, *, strict=False):
-        seen["live"] = set(live_lease_ids)
-        seen["strict"] = strict
+        seen["calls"].append((set(live_lease_ids), strict))
         return 0
 
     monkeypatch.setattr(active_sessions, "release_orphaned_leases", _release_orphans)
     monkeypatch.setattr(
-        server, "_load_cfg", lambda: {"exclusive_durable_sessions": True}
+        server,
+        "_load_active_session_config",
+        lambda: {"exclusive_durable_sessions": True},
     )
     with server._sessions_lock:
         server._sessions["closing-ui"] = session
@@ -130,8 +133,9 @@ def test_popped_session_lease_remains_live_until_teardown_finishes(monkeypatch):
 
         server._reclaim_orphaned_leases()
 
-        assert lease_id in seen["live"]
-        assert seen["strict"] is True
+        assert any(
+            lease_id in live and strict is True for live, strict in seen["calls"]
+        )
         monkeypatch.setattr(server, "_teardown_session", lambda *_a, **_k: None)
         assert server._teardown_popped_session(popped, end_reason="tui_shutdown")
         assert lease_id not in server._finalizing_active_session_lease_ids
@@ -140,15 +144,118 @@ def test_popped_session_lease_remains_live_until_teardown_finishes(monkeypatch):
         with server._sessions_lock:
             server._sessions.pop("closing-ui", None)
             server._finalizing_active_session_lease_ids.discard(lease_id)
+            server._finalizing_active_session_lease_scopes.pop(lease_id, None)
 
 
 def test_finalize_policy_resolution_failure_is_fail_closed(monkeypatch):
     def _raise():
         raise RuntimeError("config unavailable")
 
-    monkeypatch.setattr(server, "_load_cfg", _raise)
+    monkeypatch.setattr(server, "_load_active_session_config", _raise)
 
     assert server._exclusive_durable_sessions_enabled({}) is True
+
+
+def test_malformed_profile_config_blocks_claim_and_finalization(tmp_path):
+    (tmp_path / "config.yaml").write_text("gateway: [\n", encoding="utf-8")
+    session = {
+        "session_key": "malformed-config-session",
+        "profile_home": str(tmp_path),
+        "source": "tui",
+    }
+
+    lease, message = server._claim_active_session_slot(
+        session["session_key"],
+        live_session_id="ui-malformed",
+        session=session,
+    )
+
+    assert lease is None
+    assert message == active_sessions.exclusive_session_unavailable_message()
+    assert server._exclusive_durable_sessions_enabled(session) is True
+
+
+def test_cold_resume_reopens_only_after_matching_lease_claim(monkeypatch):
+    events = []
+
+    class Lease:
+        lease_id = "resume-lease"
+        session_id = "cold-session"
+        exclusive_durable_sessions = True
+        released = False
+
+        def release(self):
+            self.released = True
+            events.append(("release",))
+
+    class DB:
+        def reopen_session(self, session_id):
+            events.append(("reopen", session_id))
+
+    @contextmanager
+    def _session_db(_session):
+        yield DB()
+
+    def _claim(*_args, **_kwargs):
+        events.append(("claim",))
+        return Lease(), None
+
+    monkeypatch.setattr(server, "_claim_active_session_slot", _claim)
+    monkeypatch.setattr(server, "_session_db", _session_db)
+    session = {
+        "session_key": "cold-session",
+        "source": "tui",
+        "_resume_reopen_pending": True,
+        "active_session_lease": None,
+    }
+
+    assert events == []
+    assert server._ensure_active_session_slot("ui-cold", session) is None
+    assert events == [("claim",), ("reopen", "cold-session")]
+    assert "_resume_reopen_pending" not in session
+    assert server._ensure_active_session_slot("ui-cold", session) is None
+    assert events == [("claim",), ("reopen", "cold-session")]
+
+
+def test_orphan_reclaimer_visits_each_profile_registry(monkeypatch, tmp_path):
+    home_a = str(tmp_path / "profile-a")
+    home_b = str(tmp_path / "profile-b")
+    lease_a = SimpleNamespace(lease_id="lease-a")
+    calls = {}
+    original_scopes = set(server._active_session_registry_scopes)
+
+    def _release_orphans(live_lease_ids, *, strict=False):
+        scope = str(get_hermes_home_override() or "")
+        calls[scope] = (set(live_lease_ids), strict)
+        return 0
+
+    monkeypatch.setattr(active_sessions, "release_orphaned_leases", _release_orphans)
+    monkeypatch.setattr(
+        server,
+        "_load_active_session_config",
+        lambda: {"exclusive_durable_sessions": True},
+    )
+    with server._sessions_lock:
+        server._sessions["profile-a-ui"] = {
+            "profile_home": home_a,
+            "active_session_lease": lease_a,
+        }
+        # A failed release has already popped the lease, but the live record's
+        # profile scope must still be reconciled with an empty live-id set.
+        server._sessions["profile-b-ui"] = {
+            "profile_home": home_b,
+            "active_session_lease": None,
+        }
+    try:
+        server._reclaim_orphaned_leases()
+        assert calls[home_a] == ({"lease-a"}, True)
+        assert calls[home_b] == (set(), True)
+    finally:
+        with server._sessions_lock:
+            server._sessions.pop("profile-a-ui", None)
+            server._sessions.pop("profile-b-ui", None)
+            server._active_session_registry_scopes.clear()
+            server._active_session_registry_scopes.update(original_scopes)
 
 
 def test_exclusive_lease_must_match_the_durable_session(monkeypatch):

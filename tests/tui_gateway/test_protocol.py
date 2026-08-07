@@ -257,7 +257,7 @@ def test_session_resume_returns_hydrated_messages(server, monkeypatch):
             return None
 
         def reopen_session(self, _sid):
-            return None
+            raise AssertionError("session.resume must stay read-only before ownership")
 
         def get_resume_conversations(self, session_id):
             return (
@@ -278,8 +278,13 @@ def test_session_resume_returns_hydrated_messages(server, monkeypatch):
                 {"role": "narrator", "content": "skip"},
             ]
 
+    agent = types.SimpleNamespace(_end_session_on_close=True)
     monkeypatch.setattr(server, "_get_db", lambda: _DB())
-    monkeypatch.setattr(server, "_make_agent", lambda sid, key, session_id=None, session_db=None, **_kwargs: object())
+    monkeypatch.setattr(
+        server,
+        "_make_agent",
+        lambda sid, key, session_id=None, session_db=None, **_kwargs: agent,
+    )
     monkeypatch.setattr(server, "_init_session", lambda sid, key, agent, history, cols=80, **_kwargs: None)
     monkeypatch.setattr(server, "_session_info", lambda _agent, _session=None: {"model": "test/model"})
 
@@ -294,12 +299,51 @@ def test_session_resume_returns_hydrated_messages(server, monkeypatch):
     )
 
     assert "error" not in resp
+    assert agent._end_session_on_close is False
     assert resp["result"]["message_count"] == 3
     assert resp["result"]["messages"] == [
         {"role": "user", "text": "hello"},
         {"role": "assistant", "text": "yo", "reasoning": "thoughts"},
         {"role": "tool", "name": "tool", "context": ""},
     ]
+
+
+@pytest.mark.parametrize("resume_mode", [{"lazy": True}, {}])
+def test_non_eager_resume_is_read_only_until_first_turn(
+    server, monkeypatch, resume_mode
+):
+    class _DB:
+        def get_session(self, _sid):
+            return {"id": "cold-session"}
+
+        def get_session_by_title(self, _title):
+            return None
+
+        def reopen_session(self, _sid):
+            raise AssertionError("session.resume must stay read-only before ownership")
+
+        def get_resume_conversations(self, _session_id):
+            messages = [{"role": "user", "content": "hello"}]
+            return messages, messages
+
+        def get_messages_as_conversation(self, _sid, **_kwargs):
+            return [{"role": "user", "content": "hello"}]
+
+        def get_ancestor_display_prefix(self, _sid):
+            return []
+
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+    monkeypatch.setattr(server, "_schedule_agent_build", lambda _sid: None)
+    params = {"session_id": "cold-session", **resume_mode}
+
+    resp = server.handle_request(
+        {"id": "read-only-resume", "method": "session.resume", "params": params}
+    )
+
+    assert "error" not in resp
+    live = server._sessions[resp["result"]["session_id"]]
+    assert live["_resume_reopen_pending"] is True
+    assert live.get("active_session_lease") is None
 
 
 def test_enforce_session_cap_evicts_oldest_detached_only(server, monkeypatch):
@@ -365,6 +409,7 @@ def test_sync_session_key_after_compress_reanchors_active_session_lease(
     session = {
         "active_session_lease": lease,
         "agent": types.SimpleNamespace(session_id="session-new"),
+        "profile_home": str(home),
         "session_key": "session-old",
     }
     fake_approval = types.SimpleNamespace(

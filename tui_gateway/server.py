@@ -151,6 +151,10 @@ _sessions_lock = threading.RLock()  # reentrant: _close_session_by_id may run un
 # Lease ids remain live while a popped session completes final persistence.
 # The orphan reaper runs concurrently and otherwise cannot see them in _sessions.
 _finalizing_active_session_lease_ids: set[str] = set()
+_finalizing_active_session_lease_scopes: dict[str, str] = {}
+# A long-lived gateway can touch several profile registries. Remember each scope
+# so a failed release can be reconciled after its session leaves _sessions.
+_active_session_registry_scopes: set[str] = {""}
 _prompt_lock = threading.Lock()
 _cfg_cache: dict | None = None
 _cfg_mtime: float | None = None
@@ -501,13 +505,37 @@ def _notify_session_boundary(
         pass
 
 
+def _active_session_registry_scope_key(session: dict | None) -> str:
+    profile_home = str((session or {}).get("profile_home") or "").strip()
+    if not profile_home:
+        profile_home = str(get_hermes_home_override() or "").strip()
+    if not profile_home:
+        return ""
+    try:
+        resolved = str(Path(profile_home).expanduser().resolve())
+        launch_home = str(Path(_hermes_home).expanduser().resolve())
+        return "" if resolved == launch_home else resolved
+    except Exception:
+        return profile_home
+
+
 @contextlib.contextmanager
 def _active_session_registry_scope(session: dict | None):
     """Bind active-session registry operations to the session's profile."""
     home_token = None
     try:
-        profile_home = str((session or {}).get("profile_home") or "").strip()
-        if profile_home:
+        explicit_home = str((session or {}).get("profile_home") or "").strip()
+        profile_home = _active_session_registry_scope_key(session)
+        with _sessions_lock:
+            _active_session_registry_scopes.add(profile_home)
+        if explicit_home:
+            # An explicit launch home canonicalizes to the empty scope key but
+            # still must override any outer named-profile context.
+            home_token = set_hermes_home_override(
+                profile_home or str(_hermes_home)
+            )
+        elif profile_home:
+            # Preserve an ambient named-profile scope exactly.
             home_token = set_hermes_home_override(profile_home)
         yield
     finally:
@@ -522,12 +550,11 @@ def _claim_active_session_slot(
     surface: str = "tui",
     session: dict | None = None,
 ) -> tuple[Any, str | None]:
-    config = None
     with _active_session_registry_scope(session):
         try:
             from hermes_cli.active_sessions import try_acquire_active_session
 
-            config = _load_cfg()
+            config = _load_active_session_config()
 
             return try_acquire_active_session(
                 session_id=session_key,
@@ -537,20 +564,48 @@ def _claim_active_session_slot(
             )
         except Exception as exc:
             logger.warning("Failed to claim active session slot: %s", exc)
+            # Config/registry failures must not silently disable durable ownership.
+            # The caller may retry once the profile config or registry is healthy.
             try:
                 from hermes_cli.active_sessions import (
                     exclusive_session_unavailable_message,
-                    resolve_exclusive_durable_sessions,
                 )
 
-                if resolve_exclusive_durable_sessions(config):
-                    return None, exclusive_session_unavailable_message()
+                return None, exclusive_session_unavailable_message()
             except Exception:
-                logger.debug(
-                    "Failed to resolve exclusive session policy",
-                    exc_info=True,
-                )
-            return None, None
+                return None, "Exclusive session ownership is unavailable; retry shortly."
+
+
+def _reopen_resumed_session_after_claim(session: dict) -> str | None:
+    """Reopen a cold-resumed row only after its first-turn ownership claim."""
+    if not session.get("_resume_reopen_pending"):
+        return None
+    session_key = str(session.get("session_key") or "")
+    lease = session.get("active_session_lease")
+    if not session_key or lease is None:
+        return "Could not safely reopen this session; retry the prompt."
+    if (
+        bool(getattr(lease, "exclusive_durable_sessions", False))
+        and str(getattr(lease, "session_id", "") or "") != session_key
+    ):
+        _release_active_session_slot(session)
+        return "Could not safely reopen this session; ownership does not match."
+    try:
+        with _session_db(session) as db:
+            if db is None:
+                raise RuntimeError("session database unavailable")
+            db.reopen_session(session_key)
+    except Exception:
+        logger.warning(
+            "Failed to reopen resumed session after ownership claim: session_id=%s",
+            session_key,
+            exc_info=True,
+        )
+        _release_active_session_slot(session)
+        return "Could not safely reopen this session; retry the prompt."
+    session.pop("_resume_reopen_pending", None)
+    return None
+
 
 
 def _ensure_active_session_slot(sid: str, session: dict) -> str | None:
@@ -567,18 +622,19 @@ def _ensure_active_session_slot(sid: str, session: dict) -> str | None:
     contract _ensure_session_db_row already uses for the row itself, and keeps
     the invariant that anything holding a slot is something the user can see.
     """
-    if session.get("active_session_lease") is not None:
-        return None
-    lease, limit_message = _claim_active_session_slot(
-        str(session.get("session_key") or ""),
-        live_session_id=sid,
-        surface=_session_source(session),
-        session=session,
-    )
-    if limit_message is not None:
-        return limit_message
-    session["active_session_lease"] = lease
-    return None
+    if session.get("active_session_lease") is None:
+        lease, limit_message = _claim_active_session_slot(
+            str(session.get("session_key") or ""),
+            live_session_id=sid,
+            surface=_session_source(session),
+            session=session,
+        )
+        if limit_message is not None:
+            return limit_message
+        if lease is None:
+            return "Exclusive session ownership is unavailable; retry shortly."
+        session["active_session_lease"] = lease
+    return _reopen_resumed_session_after_claim(session)
 
 
 def _exclusive_durable_sessions_enabled(session: dict | None = None) -> bool:
@@ -587,7 +643,7 @@ def _exclusive_durable_sessions_enabled(session: dict | None = None) -> bool:
         with _active_session_registry_scope(session):
             from hermes_cli.active_sessions import resolve_exclusive_durable_sessions
 
-            return resolve_exclusive_durable_sessions(_load_cfg())
+            return resolve_exclusive_durable_sessions(_load_active_session_config())
     except Exception:
         logger.warning(
             "Failed to resolve exclusive durable-session policy during finalization",
@@ -1001,6 +1057,9 @@ def _pop_session_by_id(sid: str) -> dict | None:
                 # Keep this lease visible to _reclaim_orphaned_leases() while
                 # teardown persists and ends the row outside the registry lock.
                 _finalizing_active_session_lease_ids.add(lease_id)
+                _finalizing_active_session_lease_scopes[lease_id] = (
+                    _active_session_registry_scope_key(session)
+                )
                 session["_teardown_lease_id"] = lease_id
     if session is None:
         return None
@@ -1025,6 +1084,7 @@ def _teardown_popped_session(
         if lease_id:
             with _sessions_lock:
                 _finalizing_active_session_lease_ids.discard(lease_id)
+                _finalizing_active_session_lease_scopes.pop(lease_id, None)
             session.pop("_teardown_lease_id", None)
 
 
@@ -1182,7 +1242,7 @@ def _reap_idle_sessions() -> None:
 
 
 def _reclaim_orphaned_leases() -> None:
-    """Hand the registry the lease ids we still own so it can drop the rest."""
+    """Reconcile every profile registry touched by this gateway process."""
     try:
         from hermes_cli.active_sessions import (
             release_orphaned_leases,
@@ -1190,17 +1250,41 @@ def _reclaim_orphaned_leases() -> None:
         )
 
         with _sessions_lock:
-            live = {
-                lease.lease_id
-                for session in _sessions.values()
-                if (lease := session.get("active_session_lease")) is not None
-            }
-            live.update(_finalizing_active_session_lease_ids)
-        if dropped := release_orphaned_leases(
-            live,
-            strict=resolve_exclusive_durable_sessions(_load_cfg()),
-        ):
-            logger.info("Reclaimed %d orphaned active-session lease(s)", dropped)
+            sessions = list(_sessions.values())
+            scopes = set(_active_session_registry_scopes)
+            scopes.update(_active_session_registry_scope_key(session) for session in sessions)
+            live_by_scope: dict[str, set[str]] = {scope: set() for scope in scopes}
+            for session in sessions:
+                scope = _active_session_registry_scope_key(session)
+                lease = session.get("active_session_lease")
+                lease_id = str(getattr(lease, "lease_id", "") or "")
+                if lease_id:
+                    live_by_scope.setdefault(scope, set()).add(lease_id)
+            for lease_id in _finalizing_active_session_lease_ids:
+                scope = _finalizing_active_session_lease_scopes.get(lease_id, "")
+                live_by_scope.setdefault(scope, set()).add(lease_id)
+
+        dropped_total = 0
+        for scope, live in live_by_scope.items():
+            scoped_session = {"profile_home": scope or str(_hermes_home)}
+            try:
+                with _active_session_registry_scope(scoped_session):
+                    strict = resolve_exclusive_durable_sessions(
+                        _load_active_session_config()
+                    )
+                    dropped_total += release_orphaned_leases(live, strict=strict)
+            except Exception:
+                # Preserve the registry unchanged when its policy cannot be
+                # resolved safely; another healthy profile can still reconcile.
+                logger.debug(
+                    "orphaned lease reclaim failed for profile scope %s",
+                    scope or "<launch>",
+                    exc_info=True,
+                )
+        if dropped_total:
+            logger.info(
+                "Reclaimed %d orphaned active-session lease(s)", dropped_total
+            )
     except Exception:
         logger.debug("orphaned lease reclaim failed", exc_info=True)
 
@@ -2929,6 +3013,37 @@ def _load_cfg() -> dict:
             cfg = expanded
     except Exception:
         pass
+    return cfg
+
+
+def _load_active_session_config() -> dict:
+    """Load ownership policy config without swallowing parse or I/O failures.
+
+    General dashboard reads intentionally fail open through ``_load_cfg()``.
+    Durable-session ownership cannot: treating malformed profile YAML as an
+    empty config silently disables exclusive writers. This narrow loader uses
+    the same raw + managed + env pipeline while preserving failures for the
+    claim/finalize/reclaim callers to handle closed.
+    """
+    override = get_hermes_home_override()
+    home = Path(override).expanduser() if override else Path(_hermes_home)
+    path = home / "config.yaml"
+    try:
+        path.stat()
+    except FileNotFoundError:
+        cfg: dict = {}
+    else:
+        from hermes_cli.config import read_user_config_raw
+
+        cfg = read_user_config_raw(path)
+
+    from hermes_cli import managed_scope
+    from hermes_cli.config import _expand_env_vars
+
+    cfg = managed_scope.apply_managed_overlay(cfg)
+    cfg = _expand_env_vars(cfg)
+    if not isinstance(cfg, dict):
+        raise ValueError("active-session policy config must be a mapping")
     return cfg
 
 

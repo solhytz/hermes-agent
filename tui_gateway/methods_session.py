@@ -408,7 +408,8 @@ def _(rid, params: dict) -> dict:
         source = _resolve_session_source(str(params.get("source") or "").strip() or None)
         lease = None  # claimed lazily on the first turn (_ensure_active_session_slot)
         try:
-            db.reopen_session(target)
+            # Resume is display-only until the first real turn claims ownership.
+            # The row is reopened by _ensure_active_session_slot after that claim.
             # The child's OWN conversation only — include_ancestors would prepend
             # the parent's transcript onto the subagent's branch.
             # repair_alternation: this resume feeds LIVE REPLAY (the loaded
@@ -432,6 +433,7 @@ def _(rid, params: dict) -> dict:
             profile_home=profile_home,
             lazy=True,
         )
+        record["_resume_reopen_pending"] = True
         if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
             return _ok(rid, _reuse_live_payload(*live))
         # A delegated child mid-run emits no session events of its own — report
@@ -488,7 +490,7 @@ def _(rid, params: dict) -> dict:
         # the deferred build wires the remaining per-session callbacks.
         _enable_gateway_prompts()
         try:
-            db.reopen_session(target)
+            # Read the ended row without mutating it; first-turn ownership reopens it.
             # One lineage SELECT feeds both projections (#67142-adjacent perf,
             # from the desktop audit): the model-fed copy is alternation-repaired
             # (raw_history → sanitize_replay_history → the resumed session's
@@ -523,6 +525,7 @@ def _(rid, params: dict) -> dict:
             model_override=overrides.get("model_override"),
             resume_runtime_overrides=overrides or None,
         )
+        record["_resume_reopen_pending"] = True
         if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
             return _ok(rid, _reuse_live_payload(*live))
 
@@ -569,7 +572,7 @@ def _(rid, params: dict) -> dict:
         else None
     )
     try:
-        db.reopen_session(target)
+        # Keep resume read-only until _ensure_active_session_slot claims the row.
         # One lineage SELECT feeds both projections (see the interactive resume
         # above): the model-fed copy is alternation-repaired for LIVE REPLAY, the
         # display copy stays verbatim.
@@ -600,6 +603,13 @@ def _(rid, params: dict) -> dict:
                 platform_override=source,
                 **stored_runtime_overrides,
             )
+            # The TUI finalizer exclusively owns durable lifecycle writes. A
+            # losing concurrent eager-resume candidate can be closed before it
+            # enters _sessions, so suppress AIAgent.close()'s independent end.
+            try:
+                agent._end_session_on_close = False
+            except Exception:
+                pass
         finally:
             _clear_session_context(tokens)
     except Exception as e:
@@ -673,6 +683,7 @@ def _(rid, params: dict) -> dict:
                 # skills — must resolve to the resumed profile too).
                 if profile_home is not None:
                     _sessions[sid]["profile_home"] = str(profile_home)
+                _sessions[sid]["_resume_reopen_pending"] = True
                 _sessions[sid]["active_session_lease"] = lease
         except Exception as e:
             if lease is not None:
