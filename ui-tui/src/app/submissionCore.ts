@@ -2,6 +2,7 @@ import type { GatewayClient } from '../gatewayClient.js'
 import type { InputDetectDropResponse, PromptSubmitResponse } from '../gatewayTypes.js'
 import type { Msg } from '../types.js'
 
+import { getOverlayState, patchOverlayState } from './overlayStore.js'
 import { turnController } from './turnController.js'
 import { getUiState, patchUiState } from './uiStore.js'
 
@@ -81,6 +82,20 @@ export function submitPrompt(
     deps.gw
       .request<PromptSubmitResponse>('prompt.submit', { session_id: liveSid, text: submitText })
       .then(r => {
+        if (r?.status === 'clarify_answered') {
+          const clarify = getOverlayState().clarify
+
+          if (!r.request_id || clarify?.requestId === r.request_id) {
+            patchOverlayState({ clarify: null })
+          }
+
+          // The same agent turn resumes after the blocking clarify tool returns.
+          // Keep the busy latch set; message.complete owns the eventual settle.
+          patchUiState({ busy: true, status: 'running…' })
+
+          return
+        }
+
         // The gateway consumed a typed voice stop phrase server-side (voice
         // chat ended, no turn started) — release the busy latch; the
         // voice.transcript {stop_phrase} event handles the mode flags + notice.

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { isSessionBusyError, markSubmitting, submitPrompt, type SubmitPromptDeps } from '../app/submissionCore.js'
+import { getOverlayState, patchOverlayState, resetOverlayState } from '../app/overlayStore.js'
 import { getUiState, patchUiState, resetUiState } from '../app/uiStore.js'
 import type { GatewayClient } from '../gatewayClient.js'
 
@@ -107,6 +108,31 @@ describe('submissionCore.submitPrompt — synchronous busy (queue-race fix)', ()
     await Promise.resolve()
 
     expect(calls).toContain('prompt.submit')
+  })
+
+  it('clears the matching clarify overlay when prompt.submit rescues it', async () => {
+    resetOverlayState()
+    patchOverlayState({
+      clarify: { choices: ['A', 'B'], question: 'Which route?', requestId: 'clarify-1' }
+    })
+    const gw = {
+      request: vi.fn((method: string) =>
+        Promise.resolve(
+          method === 'input.detect_drop'
+            ? { matched: false }
+            : { request_id: 'clarify-1', status: 'clarify_answered' }
+        )
+      )
+    } as unknown as GatewayClient
+
+    submitPrompt('Use route B', makeDeps(gw))
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(getOverlayState().clarify).toBeNull()
+    expect(getUiState().busy).toBe(true)
+    expect(getUiState().status).toBe('running…')
   })
 })
 

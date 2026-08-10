@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
 import type { ComposerToken } from '../app/interfaces.js'
-import { prepareSubmission, shouldInterpolateSubmission } from '../app/useSubmission.js'
+import {
+  pendingInputSubmissionRoute,
+  prepareSubmission,
+  shouldInterpolateSubmission
+} from '../app/useSubmission.js'
 
 describe('prepareSubmission', () => {
   it('keeps the collapsed paste for display and expands the model payload', () => {
@@ -21,6 +25,20 @@ describe('prepareSubmission', () => {
 
     expect(shouldInterpolateSubmission(submission.display)).toBe(false)
     expect(submission.text).toContain('{!touch /tmp/pwned}')
+  })
+})
+
+describe('pendingInputSubmissionRoute', () => {
+  it('routes a visible clarify overlay straight to clarify.respond', () => {
+    expect(pendingInputSubmissionRoute(true, 'running…', 'clarify-1')).toBe('clarify')
+  })
+
+  it('probes the backend when the session is waiting but the overlay was lost', () => {
+    expect(pendingInputSubmissionRoute(true, 'waiting for input…', null)).toBe('probe')
+  })
+
+  it('leaves ordinary busy input to the configured queue/steer/interrupt mode', () => {
+    expect(pendingInputSubmissionRoute(true, 'running…', null)).toBe('normal')
   })
 })
 

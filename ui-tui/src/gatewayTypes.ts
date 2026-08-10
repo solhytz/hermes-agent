@@ -171,11 +171,18 @@ export interface SessionCreateResponse {
   session_id: string
 }
 
+export interface PendingClarifyPrompt {
+  choices?: null | string[]
+  question: string
+  request_id: string
+}
+
 export interface SessionResumeResponse {
   inflight?: null | SessionInflightTurn
   info?: SessionInfo
   message_count?: number
   messages: GatewayTranscriptMessage[]
+  pending_clarify?: PendingClarifyPrompt
   resumed?: string
   running?: boolean
   session_id: string
@@ -213,6 +220,7 @@ export interface SessionActivateResponse {
   info?: SessionInfo
   message_count?: number
   messages: GatewayTranscriptMessage[]
+  pending_clarify?: PendingClarifyPrompt
   running?: boolean
   session_id: string
   session_key?: string
@@ -323,6 +331,10 @@ export interface SessionSteerResponse {
 
 export interface PromptSubmitResponse {
   ok?: boolean
+  /** A normal composer submit was consumed as the answer to a pending
+   *  clarification whose overlay was hidden or lost. */
+  request_id?: string
+  status?: 'clarify_answered' | 'queued' | 'redirected' | 'steered' | 'streaming'
   /** Set when the submitted text was a bare voice stop phrase consumed
    *  server-side to end the voice chat instead of starting a turn. */
   voice_stopped?: boolean

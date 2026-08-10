@@ -9,6 +9,7 @@ import { introMsg, toTranscriptMessages } from '../domain/messages.js'
 import { ZERO } from '../domain/usage.js'
 import { type GatewayClient } from '../gatewayClient.js'
 import type {
+  PendingClarifyPrompt,
   SessionActivateResponse,
   SessionCloseResponse,
   SessionCreateResponse,
@@ -38,6 +39,18 @@ const statusFromLiveSession = (status?: string, running = false) => {
   }
 
   return running || status === 'working' ? 'running…' : 'ready'
+}
+
+export const pendingClarifyOverlay = (pending?: null | PendingClarifyPrompt) => {
+  if (!pending?.request_id || !pending.question.trim()) {
+    return null
+  }
+
+  return {
+    choices: pending.choices ?? null,
+    question: pending.question,
+    requestId: pending.request_id
+  }
 }
 
 export const writeActiveSessionFile = (sessionId: null | string, file = process.env.HERMES_TUI_ACTIVE_SESSION_FILE) => {
@@ -328,6 +341,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
           const running = Boolean(r.running || r.status === 'working' || r.status === 'waiting')
 
           resetSession()
+          patchOverlayState({ clarify: pendingClarifyOverlay(r.pending_clarify) })
           setSessionStartedAt(r.started_at ? r.started_at * 1000 : Date.now())
           const transcript = [...toTranscriptMessages(r.messages), ...liveSessionInflightMessages(r.inflight)]
           setHistoryItems(info ? [introMsg(info), ...transcript] : transcript)
@@ -380,6 +394,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
             const running = Boolean(r.running || r.status === 'working' || r.status === 'waiting')
 
             resetSession()
+            patchOverlayState({ clarify: pendingClarifyOverlay(r.pending_clarify) })
             setSessionStartedAt(r.started_at ? r.started_at * 1000 : Date.now())
 
             const resumed = [...toTranscriptMessages(r.messages), ...liveSessionInflightMessages(r.inflight)]

@@ -7768,6 +7768,75 @@ def _session_pending_kind(sid: str) -> str:
     return ""
 
 
+def _answer_pending_clarify_from_prompt(
+    sid: str,
+    session: dict,
+    answer: Any,
+    incoming_principal: Any,
+) -> str:
+    """Resolve this session's pending clarify from a normal composer submit.
+
+    A dropped/hidden ``clarify.request`` leaves the agent blocked while the TUI's
+    queue mode puts the user's typed answer behind that same turn.  Treat plain
+    text as the answer before busy-submit routing, but never consume sensitive
+    prompt kinds or text from a different authenticated principal.
+
+    Returns the resolved request id, or ``""`` when normal prompt handling must
+    continue.
+    """
+    if not sid or not isinstance(answer, str) or not answer.strip():
+        return ""
+
+    with session["history_lock"]:
+        active_principal = session.get("_active_principal")
+    if active_principal != incoming_principal and (
+        active_principal is not None or incoming_principal is not None
+    ):
+        return ""
+
+    with _prompt_lock:
+        for request_id, (owner_sid, ev) in list(_pending.items()):
+            if owner_sid != sid:
+                continue
+            event, _payload = _pending_prompt_payloads.get(
+                request_id, ("input.request", {})
+            )
+            if event != "clarify.request":
+                continue
+            _answers[request_id] = answer
+            ev.set()
+            return request_id
+    return ""
+
+
+def _session_pending_clarify(sid: str) -> dict | None:
+    """Return the minimal safe clarify payload needed to recover its TUI card."""
+    with _prompt_lock:
+        for request_id, (owner_sid, _ev) in list(_pending.items()):
+            if owner_sid != sid:
+                continue
+            event, raw = _pending_prompt_payloads.get(
+                request_id, ("input.request", {})
+            )
+            if event != "clarify.request" or not isinstance(raw, dict):
+                continue
+            question = str(raw.get("question") or "").strip()
+            if not question:
+                continue
+            raw_choices = raw.get("choices")
+            choices = (
+                [str(choice) for choice in raw_choices]
+                if isinstance(raw_choices, list)
+                else None
+            )
+            return {
+                "request_id": request_id,
+                "question": question,
+                "choices": choices,
+            }
+    return None
+
+
 def _session_live_status(sid: str, session: dict) -> str:
     if _session_pending_kind(sid):
         return "waiting"
@@ -7959,6 +8028,7 @@ def _live_session_payload(
     # matches the eager session.resume + REST transcript; the DB has its own
     # lock, so read it outside the session history lock.
     history = _live_visible_history(session, _get_db(), in_memory_history)
+    pending_clarify = _session_pending_clarify(sid)
     payload = {
         "info": _fallback_session_info(session),
         "message_count": len(history),
@@ -7973,6 +8043,8 @@ def _live_session_payload(
         payload["inflight"] = inflight
     if queued:
         payload["queued"] = queued
+    if pending_clarify:
+        payload["pending_clarify"] = pending_clarify
     return payload
 
 

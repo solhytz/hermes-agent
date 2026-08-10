@@ -10,10 +10,31 @@ import { patchUiState, resetUiState } from '../app/uiStore.js'
 import {
   hydrateLiveSessionInflight,
   liveSessionInflightMessages,
+  pendingClarifyOverlay,
   scheduleResumeScrollToBottom,
   signalFreshSessionBoundary,
   writeActiveSessionFile
 } from '../app/useSessionLifecycle.js'
+
+describe('pending clarify reconnect recovery', () => {
+  it('restores the clarify overlay from a live-session payload', () => {
+    expect(
+      pendingClarifyOverlay({
+        choices: ['A', 'B'],
+        question: 'Choose again?',
+        request_id: 'clarify-replay'
+      })
+    ).toEqual({
+      choices: ['A', 'B'],
+      question: 'Choose again?',
+      requestId: 'clarify-replay'
+    })
+  })
+
+  it('does nothing when no clarification is pending', () => {
+    expect(pendingClarifyOverlay(undefined)).toBeNull()
+  })
+})
 
 describe('fresh session boundary', () => {
   it('signals only when a live session is replaced by a different session', () => {

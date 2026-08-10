@@ -45,7 +45,7 @@ import { createSlashHandler } from './createSlashHandler.js'
 import { planGatewayRecovery } from './gatewayRecovery.js'
 import { getInputSelection } from './inputSelectionStore.js'
 import { type GatewayRpc, type StateSetter, type TranscriptRow } from './interfaces.js'
-import { $overlayState, patchOverlayState } from './overlayStore.js'
+import { $overlayState, getOverlayState, patchOverlayState } from './overlayStore.js'
 import { $goodVibesTick } from './petFlashStore.js'
 import { scrollWithSelectionBy } from './scroll.js'
 import { turnController } from './turnController.js'
@@ -664,7 +664,7 @@ export function useMainApp(gw: GatewayClient) {
 
   const answerClarify = useCallback(
     (answer: string) => {
-      const clarify = overlay.clarify
+      const clarify = getOverlayState().clarify
 
       if (!clarify) {
         return
@@ -703,12 +703,13 @@ export function useMainApp(gw: GatewayClient) {
         patchOverlayState({ clarify: null })
       })
     },
-    [appendMessage, overlay.clarify, rpc]
+    [appendMessage, rpc]
   )
 
   sysRef.current = sys
 
   const { dispatchSubmission, send, sendQueued, submit } = useSubmission({
+    answerClarify,
     appendMessage,
     composerActions,
     composerRefs,

@@ -9632,6 +9632,156 @@ def test_respond_unpacks_sid_tuple_correctly():
         server._answers.pop("rid-x", None)
 
 
+def test_prompt_submit_answers_pending_clarify_instead_of_busy_queuing(monkeypatch):
+    """A normal composer send must rescue an invisible/lost clarify overlay.
+
+    The TUI otherwise queues the text behind the running turn while the running
+    turn waits for that same text as its clarification answer, producing the
+    configured 600-second soft deadlock.
+    """
+    ev = threading.Event()
+    session = _session(running=True)
+    server._sessions["sid"] = session
+    server._pending["clarify-1"] = ("sid", ev)
+    server._pending_prompt_payloads["clarify-1"] = (
+        "clarify.request",
+        {"question": "Which route?", "choices": ["A", "B"]},
+    )
+    monkeypatch.setattr(server, "_ensure_active_session_slot", lambda *_args: None)
+
+    def fail_busy_queue(*_args, **_kwargs):
+        pytest.fail("pending clarify answer was sent to the busy queue")
+
+    monkeypatch.setattr(server, "_handle_busy_submit", fail_busy_queue)
+
+    try:
+        resp = server.handle_request(
+            {
+                "id": "1",
+                "method": "prompt.submit",
+                "params": {"session_id": "sid", "text": "Use route B"},
+            }
+        )
+
+        assert resp is not None
+        assert resp["result"] == {
+            "status": "clarify_answered",
+            "request_id": "clarify-1",
+        }
+        assert ev.is_set()
+        assert server._answers["clarify-1"] == "Use route B"
+    finally:
+        server._sessions.pop("sid", None)
+        server._pending.pop("clarify-1", None)
+        server._pending_prompt_payloads.pop("clarify-1", None)
+        server._answers.pop("clarify-1", None)
+
+
+def test_prompt_submit_does_not_consume_other_pending_prompt_kinds(monkeypatch):
+    """Ordinary text must never answer sudo/secret/native approval prompts."""
+    ev = threading.Event()
+    session = _session(running=True)
+    server._sessions["sid"] = session
+    server._pending["sudo-1"] = ("sid", ev)
+    server._pending_prompt_payloads["sudo-1"] = ("sudo.request", {})
+    monkeypatch.setattr(server, "_ensure_active_session_slot", lambda *_args: None)
+    monkeypatch.setattr(
+        server,
+        "_handle_busy_submit",
+        lambda *_args, **_kwargs: server._ok("1", {"status": "queued"}),
+    )
+
+    try:
+        resp = server.handle_request(
+            {
+                "id": "1",
+                "method": "prompt.submit",
+                "params": {"session_id": "sid", "text": "not a password"},
+            }
+        )
+
+        assert resp is not None
+        assert resp["result"]["status"] == "queued"
+        assert not ev.is_set()
+        assert "sudo-1" not in server._answers
+    finally:
+        server._sessions.pop("sid", None)
+        server._pending.pop("sudo-1", None)
+        server._pending_prompt_payloads.pop("sudo-1", None)
+        server._answers.pop("sudo-1", None)
+
+
+def test_pending_clarify_fallback_respects_active_principal():
+    """A different authenticated user cannot answer another user's clarify."""
+    ev = threading.Event()
+    session = _session(running=True, _active_principal="sol")
+    server._pending["clarify-foreign"] = ("sid", ev)
+    server._pending_prompt_payloads["clarify-foreign"] = (
+        "clarify.request",
+        {"question": "Private choice?", "choices": None},
+    )
+
+    try:
+        resolved = server._answer_pending_clarify_from_prompt(
+            "sid",
+            session,
+            "Sam's unrelated message",
+            "sam",
+        )
+
+        assert resolved == ""
+        assert not ev.is_set()
+        assert "clarify-foreign" not in server._answers
+    finally:
+        server._pending.pop("clarify-foreign", None)
+        server._pending_prompt_payloads.pop("clarify-foreign", None)
+        server._answers.pop("clarify-foreign", None)
+
+
+def test_live_session_payload_replays_pending_clarify_after_reconnect(monkeypatch):
+    """A resumed TUI gets the lost clarify overlay back, not only 'waiting'."""
+    ev = threading.Event()
+    session = _session(running=True)
+    server._pending["clarify-replay"] = ("sid", ev)
+    server._pending_prompt_payloads["clarify-replay"] = (
+        "clarify.request",
+        {"question": "Choose again?", "choices": ["A", "B"]},
+    )
+    monkeypatch.setattr(server, "_live_visible_history", lambda *_args: [])
+
+    try:
+        payload = server._live_session_payload("sid", session)
+
+        assert payload["pending_clarify"] == {
+            "request_id": "clarify-replay",
+            "question": "Choose again?",
+            "choices": ["A", "B"],
+        }
+    finally:
+        server._pending.pop("clarify-replay", None)
+        server._pending_prompt_payloads.pop("clarify-replay", None)
+
+
+def test_live_session_payload_does_not_expose_sensitive_pending_input(monkeypatch):
+    """Reconnect recovery is narrow; sudo/secret prompts stay private."""
+    ev = threading.Event()
+    session = _session(running=True)
+    server._pending["secret-replay"] = ("sid", ev)
+    server._pending_prompt_payloads["secret-replay"] = (
+        "secret.request",
+        {"prompt": "API key"},
+    )
+    monkeypatch.setattr(server, "_live_visible_history", lambda *_args: [])
+
+    try:
+        payload = server._live_session_payload("sid", session)
+
+        assert "pending_clarify" not in payload
+    finally:
+        server._pending.pop("secret-replay", None)
+        server._pending_prompt_payloads.pop("secret-replay", None)
+
+
 # ---------------------------------------------------------------------------
 # /model switch and other agent-mutating commands must reject while the
 # session is running.  agent.switch_model() mutates self.model, self.provider,

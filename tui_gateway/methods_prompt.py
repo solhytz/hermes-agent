@@ -132,6 +132,25 @@ def _(rid, params: dict) -> dict:
     from tui_gateway.authenticated_principal_context import principal_from_transport
 
     principal = principal_from_transport(request_transport)
+    clarify_request_id = _answer_pending_clarify_from_prompt(
+        sid,
+        session,
+        text,
+        principal,
+    )
+    if clarify_request_id:
+        logger.info(
+            "prompt.submit: answered pending clarify %s for session %s",
+            clarify_request_id,
+            sid,
+        )
+        return _ok(
+            rid,
+            {
+                "status": "clarify_answered",
+                "request_id": clarify_request_id,
+            },
+        )
     while True:
         busy_transport = None
         with session["history_lock"]:

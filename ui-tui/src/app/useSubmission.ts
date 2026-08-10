@@ -11,6 +11,7 @@ import { hasInterpolation, INTERPOLATION_RE } from '../protocol/interpolation.js
 import type { Msg } from '../types.js'
 
 import type { ComposerActions, ComposerRefs, ComposerState, ComposerToken } from './interfaces.js'
+import { getOverlayState } from './overlayStore.js'
 import { submitPrompt } from './submissionCore.js'
 import { turnController } from './turnController.js'
 import { getUiState, patchUiState } from './uiStore.js'
@@ -40,11 +41,43 @@ export const prepareSubmission = (display: string, tokens: ComposerToken[]) => (
   text: expandTokens(tokens)(display)
 })
 
+export type PendingInputSubmissionRoute = 'clarify' | 'normal' | 'probe'
+
+export const pendingInputSubmissionRoute = (
+  busy: boolean,
+  status: string,
+  pendingClarifyRequestId?: string | null
+): PendingInputSubmissionRoute => {
+  if (pendingClarifyRequestId) {
+    return 'clarify'
+  }
+
+  // session.resume can recover the durable "waiting" status even when the
+  // one-shot clarify.request overlay event was lost during a reconnect. Send
+  // this submit to the gateway so it can identify and resolve the prompt rather
+  // than putting the only possible answer behind the blocked turn.
+  if (busy && status === 'waiting for input…') {
+    return 'probe'
+  }
+
+  return 'normal'
+}
+
 export const shouldInterpolateSubmission = (display: string) => hasInterpolation(display)
 
 export function useSubmission(opts: UseSubmissionOptions) {
-  const { appendMessage, composerActions, composerRefs, composerState, gw, setLastUserMsg, slashRef, submitRef, sys } =
-    opts
+  const {
+    answerClarify,
+    appendMessage,
+    composerActions,
+    composerRefs,
+    composerState,
+    gw,
+    setLastUserMsg,
+    slashRef,
+    submitRef,
+    sys
+  } = opts
 
   const lastEmptyAt = useRef(0)
   const typingIdleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -279,6 +312,18 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       const editIdx = composerRefs.queueEditRef.current
       composerActions.clearIn()
+      const pendingRoute = pendingInputSubmissionRoute(
+        live.busy,
+        live.status,
+        getOverlayState().clarify?.requestId
+      )
+
+      if (pendingRoute === 'clarify') {
+        composerActions.setQueueEdit(null)
+        composerActions.pushHistory(toHistory)
+
+        return answerClarify(submission.text)
+      }
 
       if (editIdx !== null) {
         const picked = composerActions.takeQueue(editIdx, full)
@@ -305,6 +350,10 @@ export function useSubmission(opts: UseSubmissionOptions) {
       composerActions.pushHistory(toHistory)
 
       if (getUiState().busy) {
+        if (pendingRoute === 'probe') {
+          return send(submission.text, true, submission.display, value => value)
+        }
+
         return handleBusyInput(queueItem(full))
       }
 
@@ -320,6 +369,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
     },
     [
       appendMessage,
+      answerClarify,
       composerActions,
       composerRefs,
       handleBusyInput,
@@ -388,6 +438,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
 }
 
 export interface UseSubmissionOptions {
+  answerClarify: (answer: string) => void
   appendMessage: (msg: Msg) => void
   composerActions: ComposerActions
   composerRefs: ComposerRefs
