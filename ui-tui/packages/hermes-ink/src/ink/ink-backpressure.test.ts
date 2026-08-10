@@ -155,10 +155,10 @@ describe('Ink stdout backpressure coalescing (issue #31486)', () => {
       ink.onRender()
       const writesAfterFirst = stdout.chunks.length
 
-      // Mark content dirty and drive renders. The drain callback NEVER fires
-      // (pendingDrainCount stays > 0). After MAX_COALESCED_BACKPRESSURE_FRAMES
-      // coalesced retries, the renderer must force a write through.
+      // Mark content dirty and enter the first coalesced render explicitly.
+      // Under Vitest fake timers, render() alone does not flush this frame.
       ink.render(React.createElement(Text, null, 'forced'))
+      ink.onRender()
 
       // Drive enough retry ticks to exceed the ceiling.
       for (let i = 0; i <= MAX_COALESCED_BACKPRESSURE_FRAMES + 2; i++) {
