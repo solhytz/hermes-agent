@@ -10156,6 +10156,21 @@ def _maybe_setup_dashboard_auth_interactively(args) -> None:
     print()
 
 
+def _ssh_ownership_id_from_token_file_path(path: str) -> str:
+    """Extract the stable Desktop ownership ID from a token-path shape."""
+    from pathlib import Path as _Path
+
+    if not os.path.isabs(path):
+        raise SystemExit("--ssh-session-token-file must be absolute")
+    token_path = _Path(path)
+    ownership_id = token_path.parent.name
+    if not re.fullmatch(r"[0-9a-f]{32}", ownership_id):
+        raise SystemExit("--ssh-session-token-file has an invalid runtime path")
+    if not re.fullmatch(r"[0-9a-f]{16}\.token", token_path.name):
+        raise SystemExit("--ssh-session-token-file has an invalid filename")
+    return ownership_id
+
+
 def _read_ssh_session_token_file(path: str) -> str:
     """Read and unlink a Desktop SSH token from its private runtime directory."""
     if sys.platform == "win32":
@@ -10165,9 +10180,7 @@ def _read_ssh_session_token_file(path: str) -> str:
     import stat as _stat
     from pathlib import Path as _Path
 
-    if not os.path.isabs(path):
-        raise SystemExit("--ssh-session-token-file must be absolute")
-
+    _ssh_ownership_id_from_token_file_path(path)
     token_path = _Path(path)
     # The Desktop client writes the token under $HOME/.hermes/desktop-ssh: a
     # literal "~/.hermes/desktop-ssh" in apps/desktop/electron/remote-lifecycle.ts
@@ -10294,6 +10307,7 @@ def cmd_dashboard(args):
     if _ssh_owner_nonce and not re.fullmatch(r"[0-9a-f]{16}", _ssh_owner_nonce):
         raise SystemExit("--ssh-owner-nonce must be 16 lowercase hex characters")
     _ssh_session_token = None
+    _ssh_authenticated_principal = None
     if _token_file and not _headless_backend:
         raise SystemExit("--ssh-session-token-file is only valid with hermes serve")
 
@@ -10413,6 +10427,18 @@ def cmd_dashboard(args):
 
     if _token_file:
         _ssh_session_token = _read_ssh_session_token_file(_token_file)
+        from hermes_cli.dashboard_auth.principal import (
+            PrincipalConfigurationError,
+            PrincipalUnmappedError,
+            resolve_ssh_authenticated_principal,
+        )
+
+        try:
+            _ssh_authenticated_principal = resolve_ssh_authenticated_principal(
+                ownership_id=_ssh_ownership_id_from_token_file_path(_token_file)
+            )
+        except (PrincipalConfigurationError, PrincipalUnmappedError) as exc:
+            raise SystemExit(f"Desktop SSH identity rejected: {exc}") from exc
 
     # Attach gui.log early so dashboard startup/build failures are captured in
     # the same logs directory as every other Hermes surface.
@@ -10571,6 +10597,7 @@ def cmd_dashboard(args):
         headless=_headless_backend,
         ssh_session_token=_ssh_session_token,
         ssh_owner_nonce=_ssh_owner_nonce,
+        ssh_authenticated_principal=_ssh_authenticated_principal,
     )
 
 

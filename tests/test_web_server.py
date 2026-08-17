@@ -11,6 +11,7 @@ import pytest
 import uvicorn
 
 from hermes_cli import web_server
+from hermes_cli.dashboard_auth.principal import AuthenticatedPrincipal
 
 
 def _stub_uvicorn(monkeypatch):
@@ -72,6 +73,14 @@ def _stub_uvicorn(monkeypatch):
 
 def test_start_server_applies_process_local_ssh_bootstrap_state(monkeypatch):
     captured = _stub_uvicorn(monkeypatch)
+    monkeypatch.setattr(web_server, "_SSH_AUTHENTICATED_PRINCIPAL", None)
+    principal = AuthenticatedPrincipal(
+        author_id="sol",
+        display_name="Sol",
+        profile_key="sol",
+        provider="desktop-ssh",
+        subject="a" * 32,
+    )
 
     web_server.start_server(
         host="127.0.0.1",
@@ -79,10 +88,12 @@ def test_start_server_applies_process_local_ssh_bootstrap_state(monkeypatch):
         open_browser=False,
         ssh_session_token="s" * 64,
         ssh_owner_nonce="0123456789abcdef",
+        ssh_authenticated_principal=principal,
     )
 
     assert web_server._SESSION_TOKEN == "s" * 64
     assert web_server._SSH_OWNER_NONCE == "0123456789abcdef"
+    assert web_server._SSH_AUTHENTICATED_PRINCIPAL == principal
     assert captured["port"] == 0
 
 

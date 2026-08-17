@@ -252,6 +252,36 @@ class TestWsAuthOkLoopback:
         ws = _fake_ws(query={"token": web_server._SESSION_TOKEN})
         assert web_server._ws_auth_ok(ws) is True
 
+    def test_ssh_token_attaches_server_resolved_principal_and_ignores_query_identity(
+        self, loopback_app, monkeypatch
+    ):
+        principal = AuthenticatedPrincipal(
+            author_id="sam",
+            display_name="Sam",
+            profile_key="sam",
+            provider="desktop-ssh",
+            subject="b" * 32,
+        )
+        monkeypatch.setattr(
+            web_server,
+            "_SSH_AUTHENTICATED_PRINCIPAL",
+            principal,
+            raising=False,
+        )
+        ws = _fake_ws(
+            query={
+                "token": web_server._SESSION_TOKEN,
+                "author_id": "sol",
+                "profile_key": "sol",
+            }
+        )
+        assert web_server._ws_auth_ok(ws) is True
+        info = web_server._ws_authenticated_info(ws)
+        assert info is not None
+        assert info["user_id"] == "b" * 32
+        assert info["provider"] == "desktop-ssh"
+        assert info["principal"] == principal.ticket_dict()
+
 
 class TestWsAuthOkGated:
     """Gate ON — ticket path only."""

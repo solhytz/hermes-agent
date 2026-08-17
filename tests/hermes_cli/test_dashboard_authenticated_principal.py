@@ -9,6 +9,7 @@ from hermes_cli.dashboard_auth.principal import (
     PrincipalConfigurationError,
     PrincipalUnmappedError,
     resolve_authenticated_principal,
+    resolve_ssh_authenticated_principal,
 )
 
 
@@ -29,6 +30,30 @@ def _config(*, enabled: bool = True, mapping: dict | None = None) -> dict:
                         "profile_key": "sol",
                     },
                     "agent:sam-client": {
+                        "author_id": "sam",
+                        "display_name": "Sam",
+                        "profile_key": "sam",
+                    },
+                },
+            }
+        }
+    }
+
+
+def _ssh_config(*, enabled: bool = True, mapping: dict | None = None) -> dict:
+    return {
+        "dashboard": {
+            "collaboration": {
+                "enabled": enabled,
+                "ssh_ownership_principals": mapping
+                if mapping is not None
+                else {
+                    "a" * 32: {
+                        "author_id": "sol",
+                        "display_name": "Sol",
+                        "profile_key": "sol",
+                    },
+                    "b" * 32: {
                         "author_id": "sam",
                         "display_name": "Sam",
                         "profile_key": "sam",
@@ -147,3 +172,93 @@ def test_control_characters_in_display_name_are_rejected() -> None:
             subject="nous-sub-sam",
             config=config,
         )
+
+
+def test_ssh_ownership_maps_to_canonical_principal() -> None:
+    principal = resolve_ssh_authenticated_principal(
+        ownership_id="b" * 32,
+        config=_ssh_config(),
+    )
+    assert principal == AuthenticatedPrincipal(
+        author_id="sam",
+        display_name="Sam",
+        profile_key="sam",
+        provider="desktop-ssh",
+        subject="b" * 32,
+    )
+
+
+def test_disabled_collaboration_does_not_require_ssh_mapping() -> None:
+    assert (
+        resolve_ssh_authenticated_principal(
+            ownership_id="f" * 32,
+            config=_ssh_config(enabled=False, mapping={}),
+        )
+        is None
+    )
+
+
+def test_unmapped_ssh_ownership_fails_closed() -> None:
+    with pytest.raises(PrincipalUnmappedError, match="unmapped.*SSH ownership"):
+        resolve_ssh_authenticated_principal(
+            ownership_id="f" * 32,
+            config=_ssh_config(mapping={}),
+        )
+
+
+@pytest.mark.parametrize(
+    "ownership_id",
+    ["", "A" * 32, "a" * 31, "a" * 33, "../" + "a" * 29],
+)
+def test_invalid_or_spoofed_ssh_ownership_fails_closed(ownership_id: str) -> None:
+    with pytest.raises(PrincipalUnmappedError, match="invalid.*SSH ownership"):
+        resolve_ssh_authenticated_principal(
+            ownership_id=ownership_id,
+            config=_ssh_config(),
+        )
+
+
+def test_malformed_ssh_mapping_is_configuration_error() -> None:
+    config = _ssh_config()
+    config["dashboard"]["collaboration"]["ssh_ownership_principals"] = []
+    with pytest.raises(PrincipalConfigurationError, match="ssh_ownership_principals"):
+        resolve_ssh_authenticated_principal(
+            ownership_id="a" * 32,
+            config=config,
+        )
+
+
+def test_ssh_config_load_failure_fails_closed(monkeypatch, tmp_path) -> None:
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    (root / "config.yaml").write_text("dashboard: [\n", encoding="utf-8")
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
+
+    with pytest.raises(PrincipalConfigurationError, match="could not load"):
+        resolve_ssh_authenticated_principal(ownership_id="a" * 32)
+
+
+def test_ssh_mapping_is_machine_root_scoped_across_profiles(monkeypatch, tmp_path) -> None:
+    ownership_id = "a" * 32
+    root = tmp_path / ".hermes"
+    profile_home = root / "profiles" / "research"
+    profile_home.mkdir(parents=True)
+    root.joinpath("config.yaml").write_text(
+        "dashboard:\n"
+        "  collaboration:\n"
+        "    enabled: true\n"
+        "    ssh_ownership_principals:\n"
+        f"      {ownership_id}:\n"
+        "        author_id: sol\n"
+        "        display_name: Sol\n"
+        "        profile_key: sol\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
+
+    principal = resolve_ssh_authenticated_principal(ownership_id=ownership_id)
+
+    assert principal is not None
+    assert principal.author_id == "sol"
+    assert principal.profile_key == "sol"

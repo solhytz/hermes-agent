@@ -4,7 +4,11 @@ import os
 import pytest
 from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
-from hermes_cli.main import _read_ssh_session_token_file, cmd_dashboard
+from hermes_cli.main import (
+    _read_ssh_session_token_file,
+    _ssh_ownership_id_from_token_file_path,
+    cmd_dashboard,
+)
 from hermes_cli.subcommands.dashboard import build_dashboard_parser
 
 
@@ -28,8 +32,23 @@ def test_serve_help_advertises_secure_ssh_bootstrap_flags(capsys):
     assert "--ssh-owner-nonce NONCE" in output
 
 
+def test_token_path_exposes_stable_desktop_ownership_id() -> None:
+    ownership_id = "a" * 32
+    path = f"/Users/example/.hermes/desktop-ssh/{ownership_id}/0123456789abcdef.token"
+    assert _ssh_ownership_id_from_token_file_path(path) == ownership_id
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/Users/example/.hermes/desktop-ssh/short/0123456789abcdef.token",
+        "/Users/example/.hermes/desktop-ssh/" + "A" * 32 + "/0123456789abcdef.token",
+        "/Users/example/.hermes/desktop-ssh/" + "a" * 32 + "/not-a-token",
+    ],
+)
+def test_token_path_rejects_invalid_ownership_shapes(path: str) -> None:
+    with pytest.raises(SystemExit, match="invalid runtime path|invalid filename"):
+        _ssh_ownership_id_from_token_file_path(path)
 
 
 @pytest.mark.skipif(

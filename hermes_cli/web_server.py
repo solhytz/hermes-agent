@@ -57,6 +57,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from hermes_cli import __version__, __release_date__
+from hermes_cli.dashboard_auth.principal import AuthenticatedPrincipal
 from hermes_cli.config import (
     cfg_get,
     DEFAULT_CONFIG,
@@ -334,6 +335,7 @@ def _resolve_session_token() -> str:
 _SESSION_TOKEN = _resolve_session_token()
 _SESSION_HEADER_NAME = "X-Hermes-Session-Token"
 _SSH_OWNER_NONCE: Optional[str] = None
+_SSH_AUTHENTICATED_PRINCIPAL: Optional[AuthenticatedPrincipal] = None
 
 
 def _apply_ssh_session_token(token: str) -> None:
@@ -345,6 +347,16 @@ def _apply_ssh_session_token(token: str) -> None:
 def _apply_ssh_owner_nonce(nonce: Optional[str]) -> None:
     global _SSH_OWNER_NONCE
     _SSH_OWNER_NONCE = nonce
+
+
+def _apply_ssh_authenticated_principal(
+    principal: Optional[AuthenticatedPrincipal],
+) -> None:
+    """Bind the server-resolved human principal to this SSH backend process."""
+    global _SSH_AUTHENTICATED_PRINCIPAL
+    if principal is not None and not isinstance(principal, AuthenticatedPrincipal):
+        raise TypeError("ssh_authenticated_principal must be AuthenticatedPrincipal")
+    _SSH_AUTHENTICATED_PRINCIPAL = principal
 
 # In-browser Chat tab (/chat, /api/pty, /api/ws, …).  Always enabled: the
 # desktop app and the dashboard's own Chat tab both drive the agent over the
@@ -668,6 +680,7 @@ async def auth_middleware(request: Request, call_next):
                 status_code=401,
                 content={"detail": "Unauthorized"},
             )
+        request.state.authenticated_principal = _SSH_AUTHENTICATED_PRINCIPAL
     return await call_next(request)
 
 
@@ -3033,7 +3046,15 @@ async def get_ssh_ownership(request: Request):
     _require_token(request)
     if not _SSH_OWNER_NONCE:
         raise HTTPException(status_code=404, detail="SSH ownership is not active")
-    return {"ok": True, "sshOwnerNonce": _SSH_OWNER_NONCE, "protocolVersion": 1}
+    payload: dict[str, Any] = {
+        "ok": True,
+        "sshOwnerNonce": _SSH_OWNER_NONCE,
+        "protocolVersion": 1,
+    }
+    principal = getattr(request.state, "authenticated_principal", None)
+    if isinstance(principal, AuthenticatedPrincipal):
+        payload["principal"] = principal.public_dict()
+    return payload
 
 
 @app.get("/api/health")
@@ -15018,9 +15039,14 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
     if not token:
         return "no_credential", "none"
     if hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode()):
+        principal = _SSH_AUTHENTICATED_PRINCIPAL
         _store_ws_authenticated_info(
             ws,
-            {"user_id": "legacy-token", "provider": "legacy-token", "principal": None},
+            {
+                "user_id": principal.subject if principal else "legacy-token",
+                "provider": principal.provider if principal else "legacy-token",
+                "principal": principal.ticket_dict() if principal else None,
+            },
         )
         return None, "token"
     return "token_mismatch", "token"
@@ -17740,6 +17766,7 @@ def start_server(
     headless: bool = False,
     ssh_session_token: Optional[str] = None,
     ssh_owner_nonce: Optional[str] = None,
+    ssh_authenticated_principal: Optional[AuthenticatedPrincipal] = None,
 ):
     """Start the web UI server.
 
@@ -17752,11 +17779,13 @@ def start_server(
     build and no SPA mount (mount_spa() honours ``HERMES_SERVE_HEADLESS``), so
     the banner announces the bind rather than a browser URL.
 
-    ``ssh_session_token`` and ``ssh_owner_nonce`` are process-local Desktop SSH
-    bootstrap state. Neither is persisted or exported to child processes.
+    ``ssh_session_token``, ``ssh_owner_nonce``, and
+    ``ssh_authenticated_principal`` are process-local Desktop SSH bootstrap
+    state. None is persisted or exported to child processes.
     """
     _apply_ssh_session_token(ssh_session_token or "")
     _apply_ssh_owner_nonce(ssh_owner_nonce)
+    _apply_ssh_authenticated_principal(ssh_authenticated_principal)
 
     import uvicorn
 
