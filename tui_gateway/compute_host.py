@@ -487,16 +487,16 @@ class ComputeHost:
             except Exception:
                 pass
             text = frame.get("text") if "text" in frame else frame.get("prompt", "")
-            if principal is None:
-                server._run_prompt_submit(request_id, sid, session, text)
-            else:
-                server._run_prompt_submit(
-                    request_id,
-                    sid,
-                    session,
-                    text,
-                    principal=principal,
-                )
+            submit_kwargs = {"display_kind": frame.get("display_kind") or None}
+            if principal is not None:
+                submit_kwargs["principal"] = principal
+            server._run_prompt_submit(
+                request_id,
+                sid,
+                session,
+                text,
+                **submit_kwargs,
+            )
             run_thread = session.get("_run_thread")
             if run_thread is not None and hasattr(run_thread, "join"):
                 run_thread.join()

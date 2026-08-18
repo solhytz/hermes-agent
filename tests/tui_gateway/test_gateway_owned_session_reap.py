@@ -88,10 +88,6 @@ class TestFinalizeSkipsGatewaySessions:
         }
 
         with (
-            patch(
-                "tui_gateway.server._session_has_durable_write_authority",
-                return_value=True,
-            ),
             patch("tui_gateway.server._notify_session_boundary"),
             patch("tools.async_delegation.interrupt_for_session"),
             patch("tools.approval.unregister_gateway_notify"),

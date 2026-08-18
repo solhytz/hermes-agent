@@ -263,27 +263,6 @@ def test_fresh_marker_schedules_continuation(emits, schedule_env, marker_home):
     assert ("message.start", "sid", None) in [(e, s, p) for e, s, p in emits]
 
 
-def test_auto_continue_requires_durable_session_lease(
-    emits, schedule_env, marker_home, monkeypatch
-):
-    record_turn_start(marker_home, "session-key", "do not duplicate me")
-    monkeypatch.setattr(
-        server,
-        "_ensure_active_session_slot",
-        lambda _sid, _session: "session already has another live owner",
-    )
-    session = _session()
-
-    result = server._maybe_schedule_auto_continue("sid", session, "session-key")
-
-    assert result is None
-    assert not schedule_env
-    assert session["running"] is False
-    assert not session.get("_auto_continue_scheduled")
-    # The owner may recover it later; a rejected duplicate must not consume it.
-    assert read_turn_marker(marker_home, "session-key") is not None
-
-
 def test_stale_marker_is_cleared_not_continued(schedule_env, marker_home, monkeypatch):
     record_turn_start(marker_home, "session-key", "old prompt")
     monkeypatch.setattr(

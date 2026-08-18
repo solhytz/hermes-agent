@@ -162,7 +162,7 @@ def test_compute_host_reconstructs_principal_for_turn_worker(monkeypatch) -> Non
     monkeypatch.setattr(
         server,
         "_run_prompt_submit",
-        lambda rid, sid, sess, text, *, principal=None: captured.append(principal),
+        lambda rid, sid, sess, text, *, principal=None, **_kwargs: captured.append(principal),
     )
     monkeypatch.setattr(server, "_session_info", lambda *_args, **_kwargs: {})
     try:

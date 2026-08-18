@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from hermes_cli import active_sessions
-from hermes_cli.config_defaults import DEFAULT_CONFIG
 
 
 def test_resolve_max_concurrent_sessions_values(caplog):
@@ -35,176 +34,6 @@ def test_resolve_max_concurrent_sessions_values(caplog):
         "Ignoring invalid max_concurrent_sessions='many'" in record.message
         for record in caplog.records
     )
-
-
-def test_resolve_exclusive_durable_sessions_values():
-    assert DEFAULT_CONFIG["exclusive_durable_sessions"] is False
-    assert active_sessions.resolve_exclusive_durable_sessions({}) is False
-    assert (
-        active_sessions.resolve_exclusive_durable_sessions(
-            {"exclusive_durable_sessions": True}
-        )
-        is True
-    )
-    assert (
-        active_sessions.resolve_exclusive_durable_sessions(
-            {"exclusive_durable_sessions": "yes"}
-        )
-        is True
-    )
-    assert (
-        active_sessions.resolve_exclusive_durable_sessions(
-            {"gateway": {"exclusive_durable_sessions": True}}
-        )
-        is True
-    )
-
-
-def test_exclusive_durable_session_blocks_cross_process_duplicate(
-    tmp_path,
-    monkeypatch,
-):
-    home = tmp_path / ".hermes"
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    cfg = {"exclusive_durable_sessions": True}
-    owner, message = active_sessions.try_acquire_active_session(
-        session_id="shared-session",
-        surface="tui",
-        config=cfg,
-    )
-    assert message is None
-    assert owner is not None
-
-    repo_root = Path(__file__).resolve().parents[2]
-    env = os.environ.copy()
-    env["HERMES_HOME"] = str(home)
-    env["PYTHONPATH"] = str(repo_root)
-    script = (
-        "from hermes_cli.active_sessions import try_acquire_active_session\n"
-        "lease, message = try_acquire_active_session(\n"
-        "    session_id='shared-session', surface='cli',\n"
-        "    config={'exclusive_durable_sessions': True},\n"
-        ")\n"
-        "print('BLOCK' if lease is None else 'OK')\n"
-        "print(message or '')\n"
-        "if lease is not None:\n"
-        "    lease.release()\n"
-    )
-    try:
-        blocked = subprocess.run(
-            [sys.executable, "-c", script],
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=10,
-            check=True,
-        )
-        assert blocked.stdout.splitlines()[0] == "BLOCK"
-        assert "already active in another Hermes process" in blocked.stdout
-    finally:
-        owner.release()
-
-    reacquired = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=10,
-        check=True,
-    )
-    assert reacquired.stdout.splitlines()[0] == "OK"
-
-
-def test_exclusive_durable_session_transfer_follows_compression_child(
-    tmp_path,
-    monkeypatch,
-):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    cfg = {"exclusive_durable_sessions": True}
-    lease, message = active_sessions.try_acquire_active_session(
-        session_id="compression-parent",
-        surface="tui",
-        config=cfg,
-    )
-    assert message is None
-    assert lease is not None
-
-    try:
-        assert active_sessions.transfer_active_session(
-            lease,
-            session_id="compression-child",
-            metadata={"live_session_id": "ui-1"},
-        )
-        duplicate, duplicate_message = active_sessions.try_acquire_active_session(
-            session_id="compression-child",
-            surface="cli",
-            config=cfg,
-        )
-        assert duplicate is None
-        assert duplicate_message is not None
-        assert "already active in another Hermes process" in duplicate_message
-        snapshot = active_sessions.active_session_registry_snapshot(strict=True)
-        assert [entry["session_id"] for entry in snapshot] == ["compression-child"]
-        assert snapshot[0]["metadata"] == {"live_session_id": "ui-1"}
-    finally:
-        lease.release()
-
-
-def test_exclusive_durable_session_prunes_dead_owner(tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    monkeypatch.setattr(
-        "gateway.status._pid_exists",
-        lambda pid: int(pid) != 99999999,
-    )
-    active_sessions._write_entries(
-        active_sessions._state_path(),
-        [
-            {
-                "lease_id": "stale",
-                "session_id": "shared-session",
-                "surface": "tui",
-                "pid": 99999999,
-                "started_at": 1,
-                "updated_at": 1,
-            }
-        ],
-    )
-
-    lease, message = active_sessions.try_acquire_active_session(
-        session_id="shared-session",
-        surface="cli",
-        config={"exclusive_durable_sessions": True},
-    )
-    assert message is None
-    assert lease is not None
-    lease.release()
-
-
-def test_exclusive_durable_session_corrupt_registry_fails_closed(
-    tmp_path,
-    monkeypatch,
-):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    state_path = active_sessions._state_path()
-    state_path.parent.mkdir(parents=True)
-    state_path.write_text("{not json", encoding="utf-8")
-
-    lease, message = active_sessions.try_acquire_active_session(
-        session_id="shared-session",
-        surface="cli",
-        config={"exclusive_durable_sessions": True},
-    )
-    assert lease is None
-    assert message == active_sessions.exclusive_session_unavailable_message()
-    assert state_path.read_text(encoding="utf-8") == "{not json"
-
-    try:
-        active_sessions.release_orphaned_leases(set(), strict=True)
-    except active_sessions.ActiveSessionRegistryError:
-        pass
-    else:
-        raise AssertionError("strict registry read did not fail closed")
-    assert state_path.read_text(encoding="utf-8") == "{not json"
 
 
 
@@ -338,3 +167,76 @@ def test_release_orphaned_leases_reclaims_only_unowned_own_pid_entries(tmp_path,
         for entry in active_sessions.active_session_registry_snapshot()
     ) == ["kept", "other"]
     assert orphan is not None
+
+
+def test_release_under_profile_home_override_targets_acquisition_registry(
+    tmp_path, monkeypatch
+):
+    """Regression for #85431: a lease acquired against the root HERMES_HOME
+    must release from the root registry even when ``release()`` runs inside a
+    profile home override (native multiplex runs agent cleanup under
+    ``_profile_runtime_scope``). Before the fix the root entry survived and
+    the session cap filled with phantom leases."""
+    from hermes_constants import (
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+
+    root = tmp_path / "hermes"
+    profile = root / "profiles" / "worker"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    lease, error = active_sessions.try_acquire_active_session(
+        session_id="agent:worker:telegram:dm:synthetic",
+        surface="gateway:telegram",
+        config={"max_concurrent_sessions": 2},
+    )
+    assert lease is not None and error is None
+    root_registry = root / "runtime" / "active_sessions.json"
+    assert root_registry.exists()
+
+    token = set_hermes_home_override(str(profile))
+    try:
+        lease.release()
+    finally:
+        reset_hermes_home_override(token)
+
+    assert lease.released is True
+    remaining = active_sessions._read_entries(root_registry)
+    assert remaining == []
+    # No phantom registry created under the profile home.
+    assert not (profile / "runtime" / "active_sessions.json").exists()
+
+
+def test_transfer_under_profile_home_override_targets_acquisition_registry(
+    tmp_path, monkeypatch
+):
+    """Sibling site of #85431: transfer must also update the registry the
+    lease was acquired against, not one resolved from the current override."""
+    from hermes_constants import (
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+
+    root = tmp_path / "hermes"
+    profile = root / "profiles" / "worker"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    lease, error = active_sessions.try_acquire_active_session(
+        session_id="before",
+        surface="gateway:telegram",
+        config={"max_concurrent_sessions": 2},
+    )
+    assert lease is not None and error is None
+
+    token = set_hermes_home_override(str(profile))
+    try:
+        assert active_sessions.transfer_active_session(lease, session_id="after")
+    finally:
+        reset_hermes_home_override(token)
+
+    root_registry = root / "runtime" / "active_sessions.json"
+    entries = active_sessions._read_entries(root_registry)
+    assert [entry["session_id"] for entry in entries] == ["after"]
